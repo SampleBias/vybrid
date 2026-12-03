@@ -122,6 +122,11 @@ GROQ_API_KEY=your_api_key_here
 # Optional: SerpAPI for Google Search
 SERPAPI_KEY=your_serpapi_key_here
 
+# Optional: lifecycle gates and verifier (/ut, vybrid run --ut)
+# VYBRID_GATES=fmt,check,clippy,test
+# VYBRID_VERIFIER_MODEL=
+# VYBRID_UT_MAX_REPAIRS=2
+
 # Optional: Rust LSP (rust-analyzer)
 # VYBRID_RUST_LSP_ENABLED=false
 # VYBRID_RUST_LSP_COMMAND=rust-analyzer
@@ -437,6 +442,12 @@ Run **`/help`** in the REPL for the full list. Example:
 |---------|-------------|
 | `/compact [focus]` | Summarize older messages to free context (requires a configured LLM) |
 
+#### Lifecycle
+
+| Command | Description |
+|---------|-------------|
+| `/ut <task>` | Implement the task, run the gates, have a separate verifier review the diff, then accept, reject or block |
+
 ### Agent Skills
 
 Vybrid implements the [Agent Skills standard](https://agentskills.io/specification). Skills are directories with a `SKILL.md` file (YAML frontmatter + instructions). At startup, only **names and descriptions** are injected into the system prompt; the agent loads full instructions on demand with `read_file` or when you run `/skill:<name>`.
@@ -476,6 +487,69 @@ Long agent sessions can fill the context window. Vybrid handles this in two ways
 2. **Manual** — Run **`/compact`** (optional focus text) to summarize a complete older range while preserving recent messages. Only the range supplied to the model is removed, and empty, incomplete, or expanding summaries leave history unchanged. Large histories may require another `/compact`. Example: `/compact preserve compiler errors and files still being edited`.
 
 The `ctx` meter shows estimated active history, including retained task/context anchors. It is not an exact provider token count or the total stored transcript size. Tools and output reservations also consume the model's context window.
+
+### Verified tasks (`/ut`) and gates
+
+`/ut <task>` runs a task through a lifecycle that Vybrid enforces in code. The model does not decide whether its own work is accepted.
+
+1. **Baseline.** Vybrid records the working tree as a git tree object, using a temporary index so your index and commits are untouched. Submodules and other git repositories nested in the project are recorded the same way, each with its own tree.
+2. **Implement.** The agent works on the task with the full tool set.
+3. **Gates.** Vybrid itself runs `cargo fmt --all --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Exit codes decide the result. Clippy and tests are skipped when the project does not compile. The lifecycle always runs all four, whatever `VYBRID_GATES` says.
+4. **Verify.** When the gates pass, Vybrid starts a second Vybrid process as the verifier. It gets a fresh context (the requirements, the gate results and the diff) and a read-only tool set. Of Cargo it may run `check`, `test`, `build`, `clippy`, `metadata`, `tree` and `fmt --check`, with options from a fixed list. It ends with `VERDICT: PASS`, `FAIL` or `BLOCKED` and one `FINDING:` line per defect.
+5. **Decide.** A failed gate, a `FAIL` verdict, or a critical or high finding gives `REJECT`. Otherwise any missing evidence gives `BLOCKED`. Otherwise the score must reach 90 for `ACCEPT`. The score starts at 100 and loses 25, 10, 4 or 1 points for each critical, high, medium or low finding, limited by its category's share (correctness 25, Rust safety 25, testing 15, maintainability 15, security 10, reliability 10).
+6. **Repair.** After a `REJECT`, the failing gate output and the findings go back to the implementer, for at most two repair turns.
+
+`BLOCKED` covers every case where the evidence is incomplete: the directory is not a git work tree, the implementer changed no files (checked before the gates run, and the gates are then skipped), a gate could not run (for example Clippy is not installed), the verifier's reply did not follow the format, the verifier process failed or timed out, or the working tree changed while the verifier ran. Blocked runs get no score.
+
+`ACCEPT` means the gates passed and the verifier found the requirements met. It moves the task to `READY_FOR_HUMAN_TESTING`, never to complete: you still test the change, and nothing is committed or pushed. The verifier is a language model reading a diff, so its `PASS` is evidence and not proof. By default it runs on the implementer's model, including one set with `--model`, in a fresh context. Set `VYBRID_VERIFIER_MODEL` to review with a different model. The report labels the review `same-model-fresh-context` or `different-model` by comparing the two model IDs. Each run writes `lifecycle.json` and the verifier's log under `~/.vybrid/evidence/<run id>/`.
+
+The verifier's tool list keeps it from editing files, but a build script or a test it runs can still write to the project. The guarantee is the comparison of the working tree before and after the review: any visible change gives `BLOCKED`.
+
+The candidate snapshot covers tracked and untracked files, in the project's repository and in every repository nested in it. It leaves out files git ignores, the `target` directory at a repository top or the project root, and `.vybrid/`. Its limits:
+
+- Changes to ignored files are not reviewed, and a change to one during the review is not detected.
+- A file marked `assume-unchanged` in the git index is not re-read, so edits to it are missed. A `skip-worktree` file that exists on disk makes the snapshot fail, and the run ends `BLOCKED`.
+- A nested repository with no commit cannot be recorded, and neither can one that has files but has lost its git directory. Both end `BLOCKED`.
+- Each snapshot stores the files it reads as unreachable objects in `.git/objects`. `git gc` removes them.
+
+In the interactive session, outside `/ut`, Vybrid runs the gates once after any turn in which a file-editing tool changed a file, when the current directory has a `Cargo.toml`. A failure is printed and added to the conversation for your next message. No extra model request is made. Edits made through a shell command do not start the gates, and neither does `vybrid run` without `--ut`.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `VYBRID_GATES` | `fmt,check,clippy,test` | Comma-separated gates to run after an interactive turn's edits, or `off`. It does not change the lifecycle's gates. |
+| `VYBRID_VERIFIER_MODEL` | unset | Model ID for the verifier on the active provider. |
+| `VYBRID_UT_MAX_REPAIRS` | `2` | Repair turns allowed after a rejection. |
+| `VYBRID_VERIFIER_TIMEOUT_SECS` | `900` | Time limit for one verifier process. |
+
+At its time limit the verifier is killed together with the processes it started, such as a `cargo test` that is still running, so none of them keeps the build lock. This works on Unix; elsewhere only the verifier itself is killed. A git command the lifecycle runs is ended the same way after 300 seconds, and the run is then `BLOCKED`.
+
+### Headless runs (`vybrid run`)
+
+`vybrid run` executes one task without prompts, for scripts, CI and benchmarks.
+
+```bash
+vybrid run "Fix the failing test in src/parser.rs"
+echo "Add a --json flag to the status command" | vybrid run --ut --report run.json
+```
+
+| Option | Meaning |
+|--------|---------|
+| `TASK` | Task text. Read from stdin when omitted or `-`. |
+| `--ut` | Run the task through the lifecycle above. |
+| `--model <ID>` | Use this model for the run, including the `--ut` verifier unless `VYBRID_VERIFIER_MODEL` is set. Nothing is saved, and Jev routing is off for the run. |
+| `--max-rounds <N>` | Tool-round limit for each turn. At the limit the model is asked for a tool-free summary. |
+| `--report <PATH>` | Write a JSON run report. |
+| `--role <ROLE>` | `implementer` (default) or `verifier`. The lifecycle uses `verifier` for its review process. |
+
+Exit codes: `0` the agent loop finished (with `--ut`: `ACCEPT`), `1` agent or provider error (with `--ut`: `REJECT`), `2` usage or configuration error, `3` `BLOCKED` (`--ut` only). On a plain run, exit code `0` says the loop finished. It does not say the patch is correct.
+
+Options go after `run`. Commands that tools start get an empty standard input, so none can wait for input. A report path that cannot be written is a usage error before the first model request.
+
+Standard output and standard error carry progress for a person. If either is closed during a run, for example by `vybrid run ... | head`, the run continues, the report is still written and the exit code is the same. The interactive session treats a closed output stream the same way and keeps reading its input.
+
+The report holds the final message, the status, the model the last turn started on, and a ledger for the run: requests, prompt, cached and completion tokens, and calls, failures, returned bytes and time for each tool. `tokens_all_agents` adds the tokens of every verifier process, including one that ended in an error. With `--ut` the report also carries the lifecycle decision, score, gates and review. The field list is in [the run contract](vybrid-rust/evals/headless-run-contract.md).
+
+Token totals are a lower bound in three cases. Requests whose usage the provider did not report are counted in `usage_missing_requests` and add zero. A verifier that is killed at its time limit reports no tokens. With Jev routing on, the routing requests are not in the ledger, and a model switch during a turn is not shown in `model`.
 
 ### Tool performance and local metrics
 
@@ -593,7 +667,10 @@ cd vybrid-rust
 cargo fmt --check
 cargo test
 cargo clippy -- -D warnings
+python3 evals/check_lifecycle_safeguards.py   # after changing the lifecycle
 ```
+
+`tests/headless_run.rs` starts the built binary against a scripted local provider and runs real Cargo gates on a generated crate, so it needs git, rustfmt and Clippy. It makes no external API calls.
 
 ## Data Directory
 
@@ -603,10 +680,18 @@ Vybrid also stores runtime data in `~/.vybrid/`:
 
 - `messages/` — Session transcripts (searchable via memory tools)
 - `progress/` — Tool result offloads and request progress
+- `evidence/` — Lifecycle reports and verifier logs from `/ut` and `vybrid run --ut`
 - `cache/` — OpenRouter model catalog cache
 - `skills/` — Optional global Agent Skills (also `.vybrid/skills/` per project)
 
 ## Changelog
+
+### Unreleased
+
+- **`vybrid run`**: headless single-task runs with a JSON run report, a per-run token and tool ledger, and exit codes for scripts.
+- **`/ut` and `vybrid run --ut`**: a lifecycle enforced in code. Vybrid runs the Cargo gates itself, a separate read-only verifier process reviews the diff, and acceptance is decided from gate results and structured findings.
+- **Post-edit gates**: after a turn that edited files, Vybrid runs the gates and adds any failure to the conversation.
+- **Evaluation**: eight graded fixtures with hidden tests and `evals/run_bench.py`, which reports tokens per verified pass.
 
 ### 1.1.2
 

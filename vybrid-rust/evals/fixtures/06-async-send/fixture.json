@@ -1,0 +1,6 @@
+{
+  "id": "06-async-send",
+  "title": "Non-Send value held across an await in a spawned task",
+  "scenario": 6,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}

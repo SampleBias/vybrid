@@ -275,7 +275,7 @@ pub async fn run_cargo_with_store(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn run_cargo_report(
+pub(crate) async fn run_cargo_report(
     subcommand: &str,
     release: bool,
     package: Option<&str>,
@@ -305,6 +305,7 @@ pub(super) async fn run_cargo_report(
     cmd.args(&argv);
     cmd.env("CARGO_TERM_COLOR", "never");
     cmd.env("TERM", "dumb");
+    cmd.stdin(super::child_stdin());
     cmd.kill_on_drop(true);
 
     if let Some(dir) = working_directory {

@@ -355,6 +355,15 @@ impl Config {
             })
     }
 
+    /// Use `model` with the active provider for this process only. Nothing is persisted.
+    pub fn override_active_model(&mut self, model: String) {
+        match self.llm_provider {
+            LlmProvider::Groq => self.groq_model = model,
+            LlmProvider::LmStudio => self.lm_studio_model = Some(model),
+            LlmProvider::OpenRouter => self.openrouter_model = model,
+        }
+    }
+
     /// Model id for the active LLM provider (for status display).
     pub fn active_model_id(&self) -> String {
         match self.llm_provider {

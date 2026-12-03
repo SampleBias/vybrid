@@ -60,6 +60,7 @@ pub(super) async fn execute_bash_report(
     }
 
     // Capture stdout and stderr
+    cmd.stdin(super::child_stdin());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
