@@ -1,0 +1,6 @@
+{
+  "id": "03-lifetime-relation",
+  "title": "Missing lifetime relation (E0106) in layered settings",
+  "scenario": 3,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}

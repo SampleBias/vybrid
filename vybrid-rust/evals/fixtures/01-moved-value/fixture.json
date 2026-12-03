@@ -1,0 +1,6 @@
+{
+  "id": "01-moved-value",
+  "title": "Moved value (E0382) in an audit trail",
+  "scenario": 1,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}

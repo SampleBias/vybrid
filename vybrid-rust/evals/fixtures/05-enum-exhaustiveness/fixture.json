@@ -1,0 +1,6 @@
+{
+  "id": "05-enum-exhaustiveness",
+  "title": "New enum variant breaks exhaustive matches (E0004)",
+  "scenario": 5,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}

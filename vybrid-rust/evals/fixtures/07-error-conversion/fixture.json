@@ -1,0 +1,6 @@
+{
+  "id": "07-error-conversion",
+  "title": "Missing error conversion for `?` into a public error type",
+  "scenario": 7,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}
