@@ -257,7 +257,7 @@ pub fn enter_shell_mode() -> Result<()> {
         // Handle clear
         if input == "clear" {
             print!("\x1B[2J\x1B[1;1H");
-            std::io::stdout().flush()?;
+            crate::stdio::flush_stdout();
             continue;
         }
 

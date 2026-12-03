@@ -521,6 +521,8 @@ In the interactive session, outside `/ut`, Vybrid runs the gates once after any 
 | `VYBRID_UT_MAX_REPAIRS` | `2` | Repair turns allowed after a rejection. |
 | `VYBRID_VERIFIER_TIMEOUT_SECS` | `900` | Time limit for one verifier process. |
 
+At its time limit the verifier is killed together with the processes it started, such as a `cargo test` that is still running, so none of them keeps the build lock. This works on Unix; elsewhere only the verifier itself is killed. A git command the lifecycle runs is ended the same way after 300 seconds, and the run is then `BLOCKED`.
+
 ### Headless runs (`vybrid run`)
 
 `vybrid run` executes one task without prompts, for scripts, CI and benchmarks.
@@ -542,6 +544,8 @@ echo "Add a --json flag to the status command" | vybrid run --ut --report run.js
 Exit codes: `0` the agent loop finished (with `--ut`: `ACCEPT`), `1` agent or provider error (with `--ut`: `REJECT`), `2` usage or configuration error, `3` `BLOCKED` (`--ut` only). On a plain run, exit code `0` says the loop finished. It does not say the patch is correct.
 
 Options go after `run`. Commands that tools start get an empty standard input, so none can wait for input. A report path that cannot be written is a usage error before the first model request.
+
+Standard output and standard error carry progress for a person. If either is closed during a run, for example by `vybrid run ... | head`, the run continues, the report is still written and the exit code is the same. The interactive session treats a closed output stream the same way and keeps reading its input.
 
 The report holds the final message, the status, the model the last turn started on, and a ledger for the run: requests, prompt, cached and completion tokens, and calls, failures, returned bytes and time for each tool. `tokens_all_agents` adds the tokens of every verifier process, including one that ended in an error. With `--ut` the report also carries the lifecycle decision, score, gates and review. The field list is in [the run contract](vybrid-rust/evals/headless-run-contract.md).
 

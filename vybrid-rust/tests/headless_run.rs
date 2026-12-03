@@ -68,6 +68,27 @@ mod tests {{
     .leak()
 }
 
+/// Passes all four gates. Its ignored test, which the gates never run and a
+/// verifier may, records the test process's ID and then outlasts the verifier.
+#[cfg(unix)]
+fn lib_with_a_waiting_test() -> &'static str {
+    format!(
+        "{BASELINE_LIB}
+#[cfg(test)]
+mod tests {{
+    #[test]
+    #[ignore]
+    fn waits() {{
+        let record = std::env::var(\"VYBRID_E2E_TEST_PROCESS\").unwrap();
+        std::fs::write(record, std::process::id().to_string()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }}
+}}
+"
+    )
+    .leak()
+}
+
 enum Reply {
     Text(&'static str),
     Tool(&'static str, Value),
@@ -998,6 +1019,146 @@ fn lifecycle_blocks_when_the_verifier_exceeds_its_time_limit() {
         "timed out after 3s",
     );
     assert_eq!(run.verifier_requests, 1);
+}
+
+/// Whether `process` is still running. One that was killed but not yet waited
+/// for by its parent stays listed as a zombie, and counts as ended.
+#[cfg(unix)]
+fn is_running(process: u32) -> bool {
+    if Path::new("/proc/self/stat").exists() {
+        return std::fs::read_to_string(format!("/proc/{process}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+        });
+    }
+    let listing = Command::new("ps")
+        .args(["-o", "stat=", "-p", &process.to_string()])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&listing.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+/// The verifier is inside `cargo test` when its time is up, so three processes
+/// are running under the lifecycle: the verifier, cargo and the test binary.
+#[cfg(unix)]
+#[test]
+fn a_verifier_past_its_time_limit_leaves_no_process_behind() {
+    let sandbox = Sandbox::with_crate(true);
+    let record = sandbox.root.join("test-process");
+    let provider = Provider::start(
+        vec![write_lib(lib_with_a_waiting_test()), Reply::Text("Done.")],
+        vec![Reply::Tool(
+            "run_cargo",
+            json!({"subcommand": "test", "extra_args": ["--", "--ignored"]}),
+        )],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .env("VYBRID_VERIFIER_TIMEOUT_SECS", "10")
+        .env("VYBRID_E2E_TEST_PROCESS", &record)
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add a slow test."));
+
+    assert_eq!(output.status.code(), Some(3));
+    let reasons = sandbox.report()["lifecycle"]["reasons"].to_string();
+    assert!(reasons.contains("timed out after 10s"), "{reasons}");
+    let test_process: u32 = std::fs::read_to_string(&record)
+        .expect("the verifier's test never started")
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while is_running(test_process) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let outlived = is_running(test_process);
+    if outlived {
+        // Not left sleeping on the machine that ran the failing test.
+        let _ = Command::new("sh")
+            .args(["-c", "kill -s KILL \"$0\"", &test_process.to_string()])
+            .status();
+    }
+    assert!(
+        !outlived,
+        "test process {test_process} outlived the verifier"
+    );
+}
+
+/// A pipe whose reading end is already closed, so every write to it fails.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+/// Standard output and standard error carry progress for a person. Losing
+/// them changes neither the work, the report nor the exit code.
+#[test]
+fn closed_standard_streams_do_not_change_a_run_s_result() {
+    let sandbox = Sandbox::new();
+    let provider = Provider::start(
+        vec![
+            Reply::Tool(
+                "create_file",
+                json!({"path": "note.txt", "content": "hello\n"}),
+            ),
+            Reply::Text("Created note.txt."),
+        ],
+        vec![],
+    );
+    let run_with_closed_streams = |task: &str| {
+        sandbox
+            .command(Some(&provider))
+            .stdout(closed_pipe())
+            .stderr(closed_pipe())
+            .args(["run", "--report"])
+            .arg(sandbox.report_path())
+            .arg(task)
+            .status()
+            .unwrap()
+    };
+
+    let completed = run_with_closed_streams("Create note.txt containing hello.");
+    assert_eq!(completed.code(), Some(0));
+    let report = sandbox.report();
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["final_message"], "Created note.txt.");
+    assert_eq!(report["ledger"]["tool_calls"], 1);
+    assert!(sandbox.project.join("note.txt").is_file());
+
+    // The scripted provider has no reply left, and the error goes to standard error.
+    let failed = run_with_closed_streams("Say more.");
+    assert_eq!(failed.code(), Some(1));
+    let report = sandbox.report();
+    assert_eq!(report["status"], "error");
+    assert!(report["error"].as_str().unwrap().contains("no reply left"));
+}
+
+#[test]
+fn closed_standard_streams_do_not_change_a_lifecycle_decision() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![write_lib(fixed_lib()), Reply::Text("Done.")],
+        vec![Reply::Text(
+            "VERDICT: PASS\nSUMMARY: The change meets the requirements.",
+        )],
+    );
+    let status = sandbox
+        .command(Some(&provider))
+        .stdout(closed_pipe())
+        .stderr(closed_pipe())
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent.")
+        .status()
+        .unwrap();
+
+    assert_eq!(status.code(), Some(0));
+    let lifecycle = &sandbox.report()["lifecycle"];
+    assert_eq!(lifecycle["decision"], "ACCEPT");
+    assert_eq!(lifecycle["state"], "READY_FOR_HUMAN_TESTING");
+    assert_eq!(lifecycle["review"]["verdict"], "PASS");
 }
 
 /// What the gates and the verifier said about an earlier candidate does not

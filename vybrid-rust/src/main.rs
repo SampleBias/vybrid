@@ -1,3 +1,7 @@
+// Declared first: its macros replace `println!` and its siblings in every module below.
+#[macro_use]
+mod stdio;
+
 mod cli;
 mod client;
 mod compaction;
@@ -9,6 +13,7 @@ mod lsp;
 mod memory;
 mod menu;
 mod metrics;
+mod process_tree;
 mod project_context;
 mod project_docs;
 mod project_index;
@@ -25,7 +30,7 @@ use console::style;
 use dialoguer::Confirm;
 use futures::StreamExt;
 use std::borrow::Cow;
-use std::io::{self, Write};
+use std::io;
 use std::process::ExitCode;
 
 use crate::client::groq::{GroqClient, Message, Tool, ToolCall, Usage};
@@ -1237,7 +1242,7 @@ async fn process_ai_response(
                             .filter(|text| !text.is_empty())
                         {
                             print!("{}", display.thinking(reasoning));
-                            io::stdout().flush()?;
+                            crate::stdio::flush_stdout();
                         }
 
                         // Handle content
@@ -1249,7 +1254,7 @@ async fn process_ai_response(
                         {
                             content_started = true;
                             print!("{}", display.answer(content));
-                            io::stdout().flush()?;
+                            crate::stdio::flush_stdout();
                             final_content.push_str(content);
                         }
 
@@ -1257,7 +1262,7 @@ async fn process_ai_response(
                         if let Some(tc_deltas) = &choice.delta.tool_calls {
                             if !tc_deltas.is_empty() {
                                 print!("{}", display.finish());
-                                io::stdout().flush()?;
+                                crate::stdio::flush_stdout();
                             }
                             for tc_delta in tc_deltas {
                                 while tool_calls.len() <= tc_delta.index {
@@ -1378,7 +1383,7 @@ async fn process_ai_response(
 
         dismiss_spinner(&mut spinner).await;
         print!("{}", display.finish());
-        io::stdout().flush()?;
+        crate::stdio::flush_stdout();
 
         if let Some(problem) = incomplete_completion_reason(
             finish_reason.as_deref(),
@@ -2086,7 +2091,7 @@ fn handle_docs_command(input: &str, project_docs: &ProjectDocs) {
             let mut lines = Vec::new();
             loop {
                 print!("> ");
-                io::stdout().flush().unwrap();
+                crate::stdio::flush_stdout();
 
                 let mut line = String::new();
                 match io::stdin().read_line(&mut line) {

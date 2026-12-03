@@ -5,20 +5,25 @@
 //! requirements. Its PASS is evidence, not proof of correctness, and with no
 //! second model configured it shares the implementer's model.
 
+use crate::process_tree;
 use crate::tools::cargo::{self, DiagnosticFormat};
 use crate::tools::output::{truncate_utf8_middle, ToolOutputStore};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 /// Default QC milestone threshold.
 pub const ACCEPT_THRESHOLD: u32 = 90;
 const GATE_DETAIL_BYTES: usize = 3_000;
 const REVIEW_DIFF_BYTES: usize = 24_000;
+/// Longest one git command may run. A snapshot hashes only the files that
+/// changed, so git still running after this is waiting on something, such as
+/// a content filter or a file system that stopped answering.
+const GIT_TIME_LIMIT: Duration = Duration::from_secs(300);
 /// Git's built-in ID of the tree with no entries.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -611,16 +616,72 @@ pub fn assess(gates: &[GateResult], review: Option<&Review>, blockers: &[String]
     }
 }
 
+/// Wait for `child` and collect what it wrote to its pipes. A child still
+/// running after `limit` is killed with every process it started, and that is
+/// an error.
+async fn finish_within(mut child: Child, limit: Duration) -> Result<Output> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let finished = tokio::time::timeout(limit, async {
+        tokio::try_join!(child.wait(), read_pipe(&mut stdout), read_pipe(&mut stderr))
+    })
+    .await;
+    match finished {
+        Ok(finished) => {
+            let (status, stdout, stderr) = finished.context("could not wait for the process")?;
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Err(_) => {
+            // `id` is `None` once the child has been waited for. Its ID may
+            // then belong to another process, which must not be signalled.
+            if let Some(process) = child.id() {
+                process_tree::kill(process).await;
+            }
+            let _ = child.kill().await;
+            bail!("timed out after {limit:?}")
+        }
+    }
+}
+
+async fn read_pipe(pipe: &mut Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
 async fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+    git_within(root, args, index, GIT_TIME_LIMIT).await
+}
+
+async fn git_within(
+    root: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    limit: Duration,
+) -> Result<String> {
     let mut command = Command::new("git");
-    command.args(args).current_dir(root).stdin(Stdio::null());
+    command
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    let output = command
-        .output()
-        .await
+    let child = command
+        .spawn()
         .with_context(|| format!("could not run git {}", args.join(" ")))?;
+    let output = finish_within(child, limit)
+        .await
+        .with_context(|| format!("git {} did not finish", args.join(" ")))?;
     if !output.status.success() {
         bail!(
             "git {} failed: {}",
@@ -1076,10 +1137,9 @@ async fn verifier_output(job: &VerifierJob<'_>, log: &Path) -> Result<VerifierOu
         .await
         .context("could not send the review request")?;
     drop(stdin);
-    let exit = tokio::time::timeout(job.timeout, child.wait())
-        .await
-        .map_err(|_| anyhow!("timed out after {:?}", job.timeout))?
-        .context("could not wait for the verifier")?;
+    // At the time limit the verifier is usually inside a tool call, with
+    // `cargo` and what cargo started still running under it.
+    let exit = finish_within(child, job.timeout).await?.status;
 
     let bytes = tokio::fs::read(&report)
         .await
@@ -1678,5 +1738,37 @@ mod tests {
             serde_json::to_value(&record).unwrap()["log"],
             serde_json::Value::Null
         );
+    }
+
+    /// A git alias that runs a shell command stands in for whatever git may
+    /// wait on. The shell records its process ID and then becomes `sleep`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_git_command_past_its_time_limit_is_killed_with_what_it_started() {
+        let root = std::env::temp_dir().join(format!("vybrid-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let waits = [
+            "-c",
+            "alias.waits=!echo $$ > started; exec sleep 30",
+            "waits",
+        ];
+
+        let error = git_within(&root, &waits, None, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").ends_with("did not finish: timed out after 2s"),
+            "{error:#}"
+        );
+        let started = std::fs::read_to_string(root.join("started")).unwrap();
+        let sleeper: u32 = started.trim().parse().unwrap();
+        assert!(
+            process_tree::all_ended(&[sleeper]).await,
+            "process {sleeper} outlived git"
+        );
+        let version = git_within(&root, &["--version"], None, Duration::from_secs(60)).await;
+        assert!(version.unwrap().starts_with("git version"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

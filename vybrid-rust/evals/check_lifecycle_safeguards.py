@@ -12,6 +12,9 @@ Usage, from `vybrid-rust/`:
 
     python3 evals/check_lifecycle_safeguards.py [--out results.json]
 
+A mutant whose build fails is built once more, and the results record how many
+attempts each mutant took.
+
 Exit code 0 when every mutant is killed, 1 otherwise.
 """
 
@@ -204,9 +207,49 @@ MUTANTS = [
     {
         "name": "the verifier has no time limit of its own",
         "file": "src/lifecycle.rs",
-        "old": "tokio::time::timeout(job.timeout, child.wait())",
-        "new": "tokio::time::timeout(Duration::from_secs(3600), child.wait())",
+        "old": "finish_within(child, job.timeout)",
+        "new": "finish_within(child, Duration::from_secs(3600))",
         "tests": "time_limit",
+    },
+    {
+        "name": "a process is not held to its time limit",
+        "file": "src/lifecycle.rs",
+        "old": "tokio::time::timeout(limit, async {",
+        "new": "tokio::time::timeout(Duration::from_secs(3600), async {",
+        "tests": "time_limit",
+    },
+    # The same removal twice, once for each test that has to notice it.
+    {
+        "name": "a verifier past its time limit is killed without what it started",
+        "file": "src/lifecycle.rs",
+        "old": "            if let Some(process) = child.id() {\n"
+        "                process_tree::kill(process).await;\n"
+        "            }\n",
+        "new": "",
+        "tests": "leaves_no_process_behind",
+    },
+    {
+        "name": "a git command past its time limit is killed without what it started",
+        "file": "src/lifecycle.rs",
+        "old": "            if let Some(process) = child.id() {\n"
+        "                process_tree::kill(process).await;\n"
+        "            }\n",
+        "new": "",
+        "tests": "a_git_command_past_its_time_limit",
+    },
+    {
+        "name": "a kill ends the process and none of its descendants",
+        "file": "src/process_tree.rs",
+        "old": "        level = children(&table, &level);\n",
+        "new": "        level = Vec::new();\n",
+        "tests": "children_of_children",
+    },
+    {
+        "name": "a kill stops at the direct children",
+        "file": "src/process_tree.rs",
+        "old": "        level = children(&table, &level);\n",
+        "new": "        level = if tree.len() > 1 { Vec::new() } else { children(&table, &level) };\n",
+        "tests": "children_of_children",
     },
     {
         "name": "the verifier is started without the implementer's model",
@@ -294,6 +337,29 @@ MUTANTS = [
         "new": ".filter(|_| true)",
         "tests": "run_rejects",
     },
+    # Terminal output.
+    {
+        "name": "printing to a closed stream panics",
+        "file": "src/stdio.rs",
+        "old": "    let written = stream.write_fmt(text);\n",
+        "new": "    let written = stream.write_fmt(text);\n"
+        '    written.as_ref().expect("failed printing");\n',
+        "tests": "closed_standard_streams",
+    },
+    {
+        "name": "a failed flush of standard output panics",
+        "file": "src/stdio.rs",
+        "old": "    let _ = std::io::stdout().flush();\n",
+        "new": '    std::io::stdout().flush().expect("failed flushing");\n',
+        "tests": "closed_standard_streams",
+    },
+    {
+        "name": "a module is declared before the output macros",
+        "file": "src/main.rs",
+        "old": "#[macro_use]\nmod stdio;\n\nmod cli;\n",
+        "new": "mod cli;\n\n#[macro_use]\nmod stdio;\n",
+        "tests": "first_module",
+    },
 ]
 
 
@@ -342,6 +408,18 @@ def run_tests(name_filter: str | None) -> tuple[str, list[str]]:
     return "build-error", failed
 
 
+def run_tests_retrying(name_filter: str | None) -> tuple[str, list[str], int]:
+    """Like `run_tests`, with one more build after a build error. Also returns the attempts.
+
+    On a network file system Cargo's build sometimes fails while removing an
+    object file. Sources that really do not compile fail the second attempt too.
+    """
+    outcome, failed = run_tests(name_filter)
+    if outcome != "build-error":
+        return outcome, failed, 1
+    return *run_tests(name_filter), 2
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, help="write the results as JSON")
@@ -362,7 +440,7 @@ def main() -> int:
         return 1
 
     copy_sources()
-    baseline, failed = run_tests(None)
+    baseline, failed, _ = run_tests_retrying(None)
     if baseline != "survived":
         print(f"The unmutated test suite must pass first; failed: {failed}", file=sys.stderr)
         return 1
@@ -374,16 +452,18 @@ def main() -> int:
         path = TREE / mutant["file"]
         source = path.read_text()
         failed = []
+        attempts = 0
         if source.count(mutant["old"]) != 1:
             outcome = "site-not-found"
         else:
             path.write_text(source.replace(mutant["old"], mutant["new"]))
             try:
-                outcome, failed = run_tests(mutant["tests"])
+                outcome, failed, attempts = run_tests_retrying(mutant["tests"])
             finally:
                 # Written, not copied: the new modification time makes Cargo rebuild.
                 path.write_text(source)
-        print(f"{outcome:>14}  {mutant['name']}  ({len(failed)} failing)", flush=True)
+        note = ", second build attempt" if attempts == 2 else ""
+        print(f"{outcome:>14}  {mutant['name']}  ({len(failed)} failing{note})", flush=True)
         results.append(
             {
                 "mutant": mutant["name"],
@@ -391,6 +471,7 @@ def main() -> int:
                 "tests": mutant["tests"],
                 "outcome": outcome,
                 "failing_tests": len(failed),
+                "attempts": attempts,
             }
         )
 

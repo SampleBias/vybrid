@@ -277,8 +277,8 @@ while let Some(chunk_result) = stream.next().await {
   - Commands: `style().yellow()`
   - User prompts: `style().magenta().bold()`
   - Assistant output: `style().cyan().bold()`
-- Use `print!()` and `eprintln!()` for output (no logging framework)
-- Always flush stdout after prompts: `io::stdout().flush()?`
+- Use `print!()` and `eprintln!()` for output (no logging framework). In this crate the four print macros come from `src/stdio.rs`: they drop text that cannot be written and never panic, so a closed stdout cannot end a run. `stdio` must stay the first module in `lib.rs` and `main.rs`, because the macros reach only the modules declared after it.
+- Always flush stdout after prompts: `crate::stdio::flush_stdout()`
 
 ## Available Tools (for AI Agent)
 
@@ -398,6 +398,7 @@ data: [DONE]
 - `ACCEPT` maps to `READY_FOR_HUMAN_TESTING`. The lifecycle has no completed state and must not stage, commit or push.
 - `lifecycle::snapshot` builds the candidate tree in a temporary index and recurses into nested git repositories. Never write to a user's index.
 - The verifier is always started with an explicit `--model`, and the report's independence label comes from comparing the two model IDs.
+- A process the lifecycle waits for under a time limit (the verifier, git) goes through `lifecycle::finish_within`. At the limit it calls `process_tree::kill`, which ends the process and everything it started. Do not put such a process in a process group of its own: Ctrl+C and a supervisor that kills the run's group would no longer reach it.
 - After changing any of this, run `python3 evals/check_lifecycle_safeguards.py` from `vybrid-rust/`. It removes each safeguard in turn, in a copy of the sources, and expects a test to fail.
 
 ## Development Workflow

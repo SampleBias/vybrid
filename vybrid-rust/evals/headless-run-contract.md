@@ -17,6 +17,8 @@ TASK                 Task text. Read from stdin when omitted or "-".
 
 The project root is the current directory. The command never prompts: when the tool-round limit is reached the model is asked for a final tool-free summary, and commands that tools start get an empty standard input. Options go after `run`; an option before it is a usage error. A `--report` path that cannot be written is a usage error before the first model request.
 
+Standard output and standard error carry progress for a person and are not part of this interface. When either is closed during a run, the run continues, the report is written and the exit code is unchanged.
+
 With `--ut`, `--model` also sets the verifier's model unless `VYBRID_VERIFIER_MODEL` names another. The lifecycle runs all four gates whatever `VYBRID_GATES` says.
 
 Exit codes:
@@ -68,7 +70,7 @@ Written atomically to `--report` when the run ends, including on agent errors. C
 - `status` is `completed` or `error`; `error` holds the message when it is `error`.
 - Token fields are sums of provider-reported usage. Requests whose usage the provider did not report are counted in `usage_missing_requests` and contribute zero, so totals are a lower bound when that count is non-zero.
 - `model` is the model the last implementer turn started on. A rate-limit fallback during a turn is not reflected.
-- `tokens_all_agents` is `ledger.total_tokens` plus the total tokens of every verifier process the run started, including one that ended in an error. A verifier killed at its time limit reports none.
+- `tokens_all_agents` is `ledger.total_tokens` plus the total tokens of every verifier process the run started, including one that ended in an error. A verifier killed at its time limit reports none. On Unix it is killed together with the processes it started.
 - `lifecycle` is an object only with `--ut`. It always has `decision` (`ACCEPT`, `REJECT` or `BLOCKED`), `state`, `score` (0 to 100, or null when it could not be scored) and `repairs`.
 - `lifecycle.state` is `READY_FOR_HUMAN_TESTING` after `ACCEPT`, `REPAIR` after a `REJECT` with no repair turn left, `VERIFYING` when verification could not be completed, and `IMPLEMENTING` when an implementer turn failed (reported as `BLOCKED` with `status` `error`, exit code 3, and without the gates, candidate or review of an earlier turn).
 - `lifecycle` also carries `reasons`, `baseline` and `candidate` (snapshot IDs, or null), `gates`, `review`, `verifier_tokens` and `evidence` (path of the saved lifecycle report).
