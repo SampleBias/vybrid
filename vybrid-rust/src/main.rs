@@ -1,26 +1,37 @@
+// Declared first: its macros replace `println!` and its siblings in every module below.
+#[macro_use]
+mod stdio;
+
+mod cli;
 mod client;
 mod compaction;
 mod config;
 mod conversation;
+mod headless;
+mod lifecycle;
 mod lsp;
 mod memory;
 mod menu;
 mod metrics;
+mod process_tree;
 mod project_context;
 mod project_docs;
 mod project_index;
+mod role;
 mod rust_agent_reference;
 mod shell;
 mod skills;
 mod tools;
 mod ui;
+mod ut;
 
 use anyhow::Result;
 use console::style;
 use dialoguer::Confirm;
 use futures::StreamExt;
 use std::borrow::Cow;
-use std::io::{self, Write};
+use std::io;
+use std::process::ExitCode;
 
 use crate::client::groq::{GroqClient, Message, Tool, ToolCall, Usage};
 use crate::client::groq_models::{self, GroqModel};
@@ -31,35 +42,59 @@ use crate::conversation::{Conversation, ToolResultWindow};
 use crate::lsp::RustLspManager;
 use crate::memory::{AutoDreamOutcome, MemoryStore};
 use crate::project_docs::ProjectDocs;
+use crate::role::AgentRole;
 use crate::skills::SkillRegistry;
 use crate::tools::definitions::get_all_tools;
-use crate::tools::executor::{execute_tool_outcome, is_read_only_tool, ToolOutcome, ToolRuntime};
+use crate::tools::executor::{
+    execute_tool_outcome, is_read_only_tool, tool_edits_files, ToolOutcome, ToolRuntime,
+};
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let mut args = std::env::args();
-    let _exe = args.next();
-    if let Some(flag) = args.next() {
-        if flag == "--version" || flag == "-V" {
-            println!("vybrid {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
+async fn main() -> ExitCode {
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("vybrid: {message}\n\n{}", cli::USAGE);
+            return ExitCode::from(headless::EXIT_USAGE);
         }
-    }
+    };
+    let run_args = match command {
+        cli::Command::Version => {
+            println!("vybrid {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        cli::Command::Help => {
+            println!("{}", cli::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        cli::Command::Run(args) => Some(args),
+        cli::Command::Interactive => None,
+    };
 
     let config = match Config::load() {
         Ok(c) => c,
         Err(e) => {
             ui::print_error(&format!("Configuration error: {}", e));
             eprintln!("\nCould not initialize config directories or environment.");
-            std::process::exit(1);
+            return match run_args {
+                Some(_) => ExitCode::from(headless::EXIT_USAGE),
+                None => ExitCode::FAILURE,
+            };
         }
     };
 
-    // Display banner
-    ui::display_banner();
+    if let Some(args) = run_args {
+        return headless::run(config, args).await;
+    }
 
-    // Run agent mode directly
-    run_agent_mode(config).await
+    ui::display_banner();
+    match run_agent_mode(config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Run agent mode - interactive AI assistant
@@ -74,10 +109,12 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
     );
 
     if config.rust_lsp_enabled {
-        let root = menu::resolve_rust_lsp_root(&config)?;
-        if let Err(e) = rust_lsp.connect(&config.rust_lsp_command, root).await {
-            ui::print_error(&format!("Rust LSP auto-connect failed: {}", e));
-        }
+        rust_lsp
+            .start_at_launch(
+                config.rust_lsp_command.clone(),
+                menu::resolve_rust_lsp_root(&config),
+            )
+            .await;
     }
 
     if client.is_none() {
@@ -122,6 +159,15 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         file_read_cache: Default::default(),
         output_store: tools::output::ToolOutputStore::new(config.progress_dir.clone()),
         task_id: None,
+        role: AgentRole::Implementer,
+    };
+    let lifecycle_settings = lifecycle::Settings::from_env().unwrap_or_else(|message| {
+        ui::print_error(&format!("{message}. Using the default lifecycle settings."));
+        lifecycle::Settings::default()
+    });
+    let turn_options = TurnOptions {
+        interactive: true,
+        max_rounds: None,
     };
 
     loop {
@@ -280,6 +326,21 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         }
 
+        let ut_task = match input.strip_prefix("/ut") {
+            Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
+                let task = rest.trim();
+                if task.is_empty() {
+                    println!(
+                        "{}",
+                        style("Usage: /ut <task>: implement, run the gates, verify independently, then decide.").dim()
+                    );
+                    continue;
+                }
+                Some(task)
+            }
+            _ => None,
+        };
+
         let Some(ref c) = client else {
             let msg = match config.llm_provider {
                 LlmProvider::Groq => format!(
@@ -302,84 +363,181 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         };
 
-        // Add user message with lightweight project context and the memory index only.
-        let context = inject_project_context("", &project_docs, &memory_store);
-        if conversation.set_context_snapshot(
-            "project",
-            &format!("[Vybrid project context snapshot]\n{context}"),
-        ) {
-            record_latest_memory_message(&memory_store, &conversation);
-        }
-        conversation.add_task_message(input);
-        record_latest_memory_message(&memory_store, &conversation);
-
-        // Process with AI
-        let spinner_label = llm_spinner_label(config.llm_provider);
-        let mut turn_state = TurnState::new(&config);
-        let task_metrics = metrics::TaskMetrics::new();
-        tool_runtime.task_id = Some(task_metrics.id.clone());
-        let mut task_client = c.with_task_id(&task_metrics.id);
-        let groq_catalog = if matches!(config.llm_provider, LlmProvider::Groq) {
-            let mut spinner = ui::SpinnerGuard::status("models");
-            let models =
-                groq_models::fetch_models(config.groq_api_key.as_deref().unwrap_or(""), false)
-                    .await;
-            spinner.finish().await;
-            models.ok()
-        } else {
-            None
+        let mut turn_context = TurnContext {
+            config: &config,
+            conversation: &mut conversation,
+            tool_runtime: &mut tool_runtime,
+            project: Some(ProjectMemory {
+                docs: &project_docs,
+                store: &memory_store,
+            }),
         };
-        if config.jev_enabled() {
-            task_client =
-                route_cloud_turn(&config, &conversation, task_client, groq_catalog.as_deref())
-                    .await;
+
+        if let Some(task) = ut_task {
+            let run = ut::run(
+                &mut turn_context,
+                c,
+                task,
+                turn_options,
+                &lifecycle_settings,
+            )
+            .await;
+            ut::print_report(&run.report);
+            println!();
+            continue;
         }
-        let fallback = groq_models::fallback_model(
-            groq_catalog.as_deref(),
-            &config.groq_rate_limit_fallback_model,
-            &config.groq_model,
-            task_client.model(),
-        );
-        let has_alternative = fallback != task_client.model();
-        if matches!(config.llm_provider, LlmProvider::Groq) && !has_alternative {
-            task_client = task_client.with_rate_limit_wait();
-        }
-        let mut route_state = RouteState::new(
-            matches!(config.llm_provider, LlmProvider::Groq) && has_alternative,
-            fallback,
-            config.groq_compound_model.clone(),
-            config.groq_compound_mini_model.clone(),
-            config.compound_enabled
-                && groq_catalog.as_ref().is_some_and(|models| {
-                    [
-                        &config.groq_compound_model,
-                        &config.groq_compound_mini_model,
-                    ]
-                    .iter()
-                    .all(|id| models.iter().any(|m| m.active && &m.id == *id))
-                }),
-        );
-        let outcome = process_ai_response(
-            &task_client,
-            &mut conversation,
-            &tool_runtime,
-            0,
-            spinner_label,
-            &mut route_state,
-            &mut turn_state,
-        )
-        .await;
-        task_metrics.finish(outcome.is_ok());
-        if let Err(e) = outcome {
-            ui::print_error(&format!("AI error: {}", e));
+
+        let turn = run_turn(&mut turn_context, c, input, turn_options).await;
+        match turn.result {
+            Ok(()) if turn.edited => {
+                ut::gates_after_edits(&mut turn_context, &lifecycle_settings).await;
+            }
+            Ok(()) => {}
+            Err(e) => ui::print_error(&format!("AI error: {}", e)),
         }
 
         println!();
     }
 
+    rust_lsp.disconnect().await?;
     run_autodream_idle_consolidation(&memory_store);
 
     Ok(())
+}
+
+/// Project documentation and memory offered to the model as turn context.
+#[derive(Clone, Copy)]
+struct ProjectMemory<'a> {
+    docs: &'a ProjectDocs,
+    store: &'a MemoryStore,
+}
+
+/// Session state that an agent turn reads and updates.
+struct TurnContext<'a> {
+    config: &'a Config,
+    conversation: &'a mut Conversation,
+    tool_runtime: &'a mut ToolRuntime,
+    /// `None` gives the model only the task text, as the verifier needs.
+    project: Option<ProjectMemory<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct TurnOptions {
+    /// Whether the turn may ask the user to extend the tool-round limit.
+    interactive: bool,
+    /// Overrides `VYBRID_MAX_TOOL_ROUNDS` when set.
+    max_rounds: Option<u32>,
+}
+
+struct TurnReport {
+    ledger: metrics::Ledger,
+    /// Model the turn started on, after routing. A rate-limit fallback during
+    /// the turn is not reflected.
+    model: String,
+    /// A file-editing tool succeeded during the turn.
+    edited: bool,
+    result: Result<()>,
+}
+
+/// Run one agent turn: add the task, route the model, and loop until the model
+/// stops calling tools.
+async fn run_turn(
+    ctx: &mut TurnContext<'_>,
+    client: &GroqClient,
+    input: &str,
+    options: TurnOptions,
+) -> TurnReport {
+    let config = ctx.config;
+    // Add user message with lightweight project context and the memory index only.
+    if let Some(project) = ctx.project {
+        let context = inject_project_context("", project.docs, project.store);
+        if ctx.conversation.set_context_snapshot(
+            "project",
+            &format!("[Vybrid project context snapshot]\n{context}"),
+        ) {
+            record_latest_memory_message(project.store, ctx.conversation);
+        }
+    }
+    ctx.conversation.add_task_message(input);
+    if let Some(project) = ctx.project {
+        record_latest_memory_message(project.store, ctx.conversation);
+    }
+
+    // Process with AI
+    let spinner_label = llm_spinner_label(config.llm_provider);
+    let mut turn_state = TurnState::new(config);
+    turn_state.interactive = options.interactive;
+    if let Some(max_rounds) = options.max_rounds {
+        turn_state.max_rounds = max_rounds;
+    }
+    let task_metrics = metrics::TaskMetrics::new();
+    ctx.tool_runtime.task_id = Some(task_metrics.id.clone());
+    let mut task_client = client.with_task_id(&task_metrics.id);
+    let groq_catalog = if matches!(config.llm_provider, LlmProvider::Groq) {
+        let api_key = config.groq_api_key.as_deref().unwrap_or("");
+        let cached = groq_models::models_for_turn(api_key);
+        if cached.is_none() && (config.jev_enabled() || config.compound_enabled) {
+            let mut spinner = ui::SpinnerGuard::status("models");
+            let catalog = groq_models::fetch_models(api_key, false).await.ok();
+            spinner.finish().await;
+            catalog
+        } else {
+            cached
+        }
+    } else {
+        None
+    };
+    if config.jev_enabled() {
+        task_client = route_cloud_turn(
+            config,
+            ctx.conversation,
+            task_client,
+            groq_catalog.as_deref(),
+        )
+        .await;
+    }
+    let fallback = groq_models::fallback_model(
+        groq_catalog.as_deref(),
+        &config.groq_rate_limit_fallback_model,
+        &config.groq_model,
+        task_client.model(),
+    );
+    let has_alternative = fallback != task_client.model();
+    if matches!(config.llm_provider, LlmProvider::Groq) && !has_alternative {
+        task_client = task_client.with_rate_limit_wait();
+    }
+    let mut route_state = RouteState::new(
+        matches!(config.llm_provider, LlmProvider::Groq) && has_alternative,
+        fallback,
+        config.groq_compound_model.clone(),
+        config.groq_compound_mini_model.clone(),
+        config.compound_enabled
+            && groq_catalog.as_ref().is_some_and(|models| {
+                [
+                    &config.groq_compound_model,
+                    &config.groq_compound_mini_model,
+                ]
+                .iter()
+                .all(|id| models.iter().any(|m| m.active && &m.id == *id))
+            }),
+    )
+    .with_tools(ctx.tool_runtime.role.tools());
+    let result = process_ai_response(
+        &task_client,
+        ctx.conversation,
+        ctx.tool_runtime,
+        0,
+        spinner_label,
+        &mut route_state,
+        &mut turn_state,
+    )
+    .await;
+    TurnReport {
+        ledger: task_metrics.finish(result.is_ok()),
+        model: task_client.model().to_owned(),
+        edited: turn_state.edited,
+        result,
+    }
 }
 
 /// One Jev decision for this user turn. The returned client is used for the whole tool loop.
@@ -500,6 +658,10 @@ struct TurnState {
     compactor: Compactor,
     /// Counts of identical read-only tool calls since the last mutating tool ran.
     repeated_tool_calls: std::collections::HashMap<String, u32>,
+    /// When false, reaching the round limit asks the model to wrap up instead of asking the user.
+    interactive: bool,
+    /// A file-editing tool succeeded this turn.
+    edited: bool,
 }
 
 impl TurnState {
@@ -510,6 +672,8 @@ impl TurnState {
             retry_context_token_budget: config.retry_context_token_budget,
             compactor: Compactor::new(config.progress_dir.clone()),
             repeated_tool_calls: std::collections::HashMap::new(),
+            interactive: true,
+            edited: false,
         }
     }
 }
@@ -555,6 +719,8 @@ struct RouteState {
     compound_enabled: bool,
     tools_required: bool,
     mode: RouteMode,
+    /// The role's tool set, identical on every request of the turn.
+    tools: &'static [Tool],
 }
 
 impl RouteState {
@@ -574,7 +740,13 @@ impl RouteState {
             compound_enabled,
             tools_required: true,
             mode: RouteMode::Primary,
+            tools: get_all_tools(),
         }
+    }
+
+    fn with_tools(mut self, tools: &'static [Tool]) -> Self {
+        self.tools = tools;
+        self
     }
 
     fn client_for_request(&self, primary: &GroqClient) -> GroqClient {
@@ -596,14 +768,14 @@ impl RouteState {
         }
     }
 
-    /// The full tool set is sent on every tool-capable request. Tool definitions
+    /// The role's whole tool set is sent on every tool-capable request. Tool definitions
     /// are part of Groq's cached prompt prefix, so a stable set across rounds is
     /// both cheaper and faster than per-round reduced profiles (which caused a
     /// full cache miss whenever the profile changed between rounds).
     fn tools_for_request(&self) -> Option<&'static [Tool]> {
         match self.mode {
             RouteMode::Compound | RouteMode::CompoundMini => None,
-            _ => Some(get_all_tools()),
+            _ => Some(self.tools),
         }
     }
 
@@ -843,13 +1015,14 @@ async fn process_ai_response(
             ))
             .yellow()
         );
-        let extend = Confirm::new()
-            .with_prompt(format!(
-                "Let the agent continue for another {ROUND_EXTENSION} tool rounds?"
-            ))
-            .default(true)
-            .interact()
-            .unwrap_or(false);
+        let extend = turn.interactive
+            && Confirm::new()
+                .with_prompt(format!(
+                    "Let the agent continue for another {ROUND_EXTENSION} tool rounds?"
+                ))
+                .default(true)
+                .interact()
+                .unwrap_or(false);
         if extend {
             turn.max_rounds += ROUND_EXTENSION;
         } else {
@@ -1069,7 +1242,7 @@ async fn process_ai_response(
                             .filter(|text| !text.is_empty())
                         {
                             print!("{}", display.thinking(reasoning));
-                            io::stdout().flush()?;
+                            crate::stdio::flush_stdout();
                         }
 
                         // Handle content
@@ -1081,7 +1254,7 @@ async fn process_ai_response(
                         {
                             content_started = true;
                             print!("{}", display.answer(content));
-                            io::stdout().flush()?;
+                            crate::stdio::flush_stdout();
                             final_content.push_str(content);
                         }
 
@@ -1089,7 +1262,7 @@ async fn process_ai_response(
                         if let Some(tc_deltas) = &choice.delta.tool_calls {
                             if !tc_deltas.is_empty() {
                                 print!("{}", display.finish());
-                                io::stdout().flush()?;
+                                crate::stdio::flush_stdout();
                             }
                             for tc_delta in tc_deltas {
                                 while tool_calls.len() <= tc_delta.index {
@@ -1210,7 +1383,7 @@ async fn process_ai_response(
 
         dismiss_spinner(&mut spinner).await;
         print!("{}", display.finish());
-        io::stdout().flush()?;
+        crate::stdio::flush_stdout();
 
         if let Some(problem) = incomplete_completion_reason(
             finish_reason.as_deref(),
@@ -1329,6 +1502,11 @@ async fn process_ai_response(
         for (tool_call, result) in executable.iter().zip(results) {
             match &result {
                 Ok(outcome) => {
+                    turn.edited |= outcome.success()
+                        && tool_edits_files(
+                            &tool_call.function.name,
+                            &tool_call.function.arguments,
+                        );
                     ui::print_tool_result(&tool_call.function.name, outcome.success());
                     // Show brief output for some tools
                     if tool_call.function.name == "execute_bash_command"
@@ -1737,6 +1915,13 @@ fn show_help() {
         style("/compact [focus]").yellow()
     );
     println!();
+    println!("{}", style("Lifecycle Commands:").cyan().bold());
+    println!("{}", style("─".repeat(40)).dim());
+    println!(
+        "  {}  - Implement, run the gates, verify independently, then accept or reject",
+        style("/ut <task>").yellow()
+    );
+    println!();
 }
 
 fn handle_thinking_command(input: &str, config: &mut Config, client: &mut Option<GroqClient>) {
@@ -1906,7 +2091,7 @@ fn handle_docs_command(input: &str, project_docs: &ProjectDocs) {
             let mut lines = Vec::new();
             loop {
                 print!("> ");
-                io::stdout().flush().unwrap();
+                crate::stdio::flush_stdout();
 
                 let mut line = String::new();
                 match io::stdin().read_line(&mut line) {
@@ -2186,6 +2371,8 @@ mod retry_tests {
             retry_context_token_budget: 18_000,
             compactor: Compactor::new(root.clone()),
             repeated_tool_calls: Default::default(),
+            interactive: true,
+            edited: false,
         };
         let mut route = RouteState::new(false, String::new(), String::new(), String::new(), false);
         let mut c = Conversation::new("system");

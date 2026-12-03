@@ -2,6 +2,22 @@
 
 Run `cargo fmt --check`, `cargo test --locked`, and `cargo clippy --all-targets -- -D warnings` before a release build. `tests/efficiency_regressions.rs` covers history boundaries, snapshot deduplication, search limits, file continuation, raw log preservation, and compiler summaries. Unit tests cover transport byte splits, LSP synchronization, shared file buffers, and attempt accounting. `tests/provider_regressions.rs` uses a local loopback HTTP server to check fragmented Unicode tool arguments, unexpected stream EOF, and incomplete summary rejection; its environment must allow loopback sockets. It makes no external API calls.
 
+`tests/headless_run.rs` starts the real binary against a scripted loopback provider and covers `vybrid run`, the run report, the verifier role and the `/ut` lifecycle, including real Cargo gates on a generated crate. It needs git, cargo, rustfmt and clippy. `python3 evals/check_lifecycle_safeguards.py` removes each lifecycle safeguard in turn and expects a test to fail.
+
+## Tokens per verified task
+
+The headline measure is `tokens_per_verified_pass`: all tokens spent by every agent process, including failed runs and verifier processes, divided by the number of runs that pass hidden tests the agent never sees. [`fixtures/README.md`](fixtures/README.md) describes the eight graded fixtures and `run_bench.py`, and [`headless-run-contract.md`](headless-run-contract.md) defines the interface.
+
+```sh
+cargo build --release
+python3 evals/run_bench.py --repeat 3 --out results/plain.json
+python3 evals/run_bench.py --ut --repeat 3 --out results/ut.json
+```
+
+Compare a plain run with `--ut` on the same model, fixtures and repetitions. `--ut` spends more tokens per run (repair turns and the verifier), so it earns its cost only if it raises the pass rate enough to lower tokens per verified pass, or if its `ACCEPT` decisions agree with the hidden tests. The `decision_vs_hidden_tests` table shows the second: an `ACCEPT` whose hidden tests fail is the lifecycle's most important error. These runs call the provider and spend tokens, so the operator chooses the model and the spending limit.
+
+## Request metrics
+
 For a local metadata log, launch with:
 
 ```sh

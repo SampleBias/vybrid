@@ -13,6 +13,7 @@ pub enum ToolProfile {
     Navigate,
     Edit,
     Build,
+    Verify,
     None,
 }
 
@@ -55,6 +56,14 @@ pub fn get_tools_for_profile(profile: ToolProfile) -> Vec<Tool> {
             "rust_project_snapshot",
             "rust_lsp_query",
             "read_file",
+        ],
+        ToolProfile::Verify => &[
+            "read_file",
+            "read_multiple_files",
+            "enhanced_grep",
+            "run_cargo",
+            "cargo_metadata",
+            "rust_project_snapshot",
         ],
         ToolProfile::None => &[],
     };

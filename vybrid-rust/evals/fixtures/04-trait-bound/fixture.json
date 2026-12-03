@@ -1,0 +1,6 @@
+{
+  "id": "04-trait-bound",
+  "title": "Missing trait bound on a generic text table",
+  "scenario": 4,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}

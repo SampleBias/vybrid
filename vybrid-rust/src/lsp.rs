@@ -81,6 +81,7 @@ struct RustLspProcess {
 struct RustLspInner {
     status: Arc<Mutex<RustLspStatus>>,
     process: Mutex<Option<RustLspProcess>>,
+    startup: Mutex<Option<JoinHandle<()>>>,
     pending: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, Value>>>,
     opened_documents: Mutex<HashMap<String, (i32, u64)>>,
@@ -139,6 +140,7 @@ impl RustLspManager {
             inner: Arc::new(RustLspInner {
                 status: Arc::new(Mutex::new(status)),
                 process: Mutex::new(None),
+                startup: Mutex::new(None),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 diagnostics: Arc::new(Mutex::new(HashMap::new())),
                 opened_documents: Mutex::new(HashMap::new()),
@@ -155,11 +157,47 @@ impl RustLspManager {
         self.status().await.state == RustLspState::Connected
     }
 
+    pub async fn start_at_launch(&self, command: String, root: Result<PathBuf>) {
+        let mut startup = self.inner.startup.lock().await;
+        let root = match root {
+            Ok(root) => root,
+            Err(error) => {
+                self.set_status(RustLspState::Error, &command, None, Some(error.to_string()))
+                    .await;
+                return;
+            }
+        };
+        self.set_status(RustLspState::Connecting, &command, Some(root.clone()), None)
+            .await;
+        let manager = self.clone();
+        *startup = Some(tokio::spawn(async move {
+            let _ = manager.finish_connect(&command, root).await;
+        }));
+    }
+
     pub async fn connect(&self, command: &str, root: PathBuf) -> Result<()> {
-        self.disconnect().await.ok();
+        let mut startup = self.inner.startup.lock().await;
+        self.disconnect_inner(&mut startup).await;
         self.set_status(RustLspState::Connecting, command, Some(root.clone()), None)
             .await;
+        self.finish_connect(command, root).await
+    }
 
+    async fn finish_connect(&self, command: &str, root: PathBuf) -> Result<()> {
+        let result = self.initialize(command, &root).await;
+        let (state, message) = match &result {
+            Ok(()) => (RustLspState::Connected, None),
+            Err(error) => {
+                self.stop_process().await;
+                (RustLspState::Error, Some(format!("{error:#}")))
+            }
+        };
+        self.set_status(state, command, Some(root), message).await;
+        result
+    }
+
+    async fn initialize(&self, command: &str, root: &Path) -> Result<()> {
+        let root_uri = path_to_file_uri(root)?;
         let mut parts = command.split_whitespace();
         let program = parts
             .next()
@@ -174,15 +212,9 @@ impl RustLspManager {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                let msg = format!("failed to spawn {program}: {e}");
-                self.set_status(RustLspState::Error, command, Some(root), Some(msg.clone()))
-                    .await;
-                return Err(anyhow!(msg));
-            }
-        };
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn {program}"))?;
 
         let stdin =
             Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| {
@@ -218,7 +250,6 @@ impl RustLspManager {
             });
         }
 
-        let root_uri = path_to_file_uri(&root)?;
         let init = json!({
             "processId": std::process::id(),
             "rootPath": root.to_string_lossy(),
@@ -245,56 +276,55 @@ impl RustLspManager {
             }]
         });
 
-        match timeout(INIT_TIMEOUT, self.request("initialize", init)).await {
-            Ok(Ok(_)) => {
-                self.notify("initialized", json!({})).await?;
-                self.set_status(RustLspState::Connected, command, Some(root), None)
-                    .await;
-                Ok(())
-            }
-            Ok(Err(e)) => {
-                self.set_status(
-                    RustLspState::Error,
-                    command,
-                    Some(root),
-                    Some(format!("initialize failed: {e}")),
-                )
-                .await;
-                Err(e)
-            }
-            Err(_) => {
-                let msg = "initialize timed out".to_string();
-                self.set_status(RustLspState::Error, command, Some(root), Some(msg.clone()))
-                    .await;
-                Err(anyhow!(msg))
-            }
-        }
+        timeout(INIT_TIMEOUT, async {
+            self.request("initialize", init)
+                .await
+                .context("initialize failed")?;
+            self.notify("initialized", json!({}))
+                .await
+                .context("could not send initialized notification")
+        })
+        .await
+        .context("initialize timed out")?
     }
 
     pub async fn disconnect(&self) -> Result<()> {
-        if self.inner.process.lock().await.is_none() {
-            self.set_state_only(RustLspState::Off).await;
-            return Ok(());
+        let mut startup = self.inner.startup.lock().await;
+        self.disconnect_inner(&mut startup).await;
+        Ok(())
+    }
+
+    async fn disconnect_inner(&self, startup: &mut Option<JoinHandle<()>>) {
+        if let Some(task) = startup.take() {
+            task.abort();
+            let _ = task.await;
         }
+        if self.is_connected().await {
+            let _ = timeout(Duration::from_secs(1), async {
+                let _ = self.request("shutdown", Value::Null).await;
+                let _ = self.notify("exit", Value::Null).await;
+            })
+            .await;
+        }
+        self.stop_process().await;
+        self.set_state_only(RustLspState::Off).await;
+    }
 
-        let _ = self.request("shutdown", Value::Null).await;
-        let _ = self.notify("exit", Value::Null).await;
-
-        let mut process = self.inner.process.lock().await;
-        if let Some(mut process) = process.take() {
+    async fn stop_process(&self) {
+        let process = self.inner.process.lock().await.take();
+        if let Some(mut process) = process {
             process.reader_task.abort();
             process.stderr_task.abort();
             let _ = process.child.kill().await;
+            let _ = process.reader_task.await;
+            let _ = process.stderr_task.await;
         }
         self.inner.pending.lock().await.clear();
         self.inner.diagnostics.lock().await.clear();
         self.inner.opened_documents.lock().await.clear();
-        self.set_state_only(RustLspState::Off).await;
-        Ok(())
     }
 
     pub async fn restart(&self, command: &str, root: PathBuf) -> Result<()> {
-        self.disconnect().await.ok();
         self.connect(command, root).await
     }
 
@@ -676,6 +706,59 @@ fn truncate_json(label: &str, value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_does_not_wait_for_initialize_and_disconnect_cancels_it() {
+        let manager = RustLspManager::new("sleep 60", None);
+        let root = std::env::current_dir().unwrap();
+        timeout(
+            Duration::from_secs(2),
+            manager.start_at_launch("sleep 60".into(), Ok(root)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(manager.status().await.state, RustLspState::Connecting);
+        timeout(Duration::from_secs(2), async {
+            while manager.inner.pending.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(2), manager.disconnect())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manager.status().await.state, RustLspState::Off);
+        assert!(manager.inner.process.lock().await.is_none());
+        assert!(manager.inner.pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_reports_invalid_root_and_spawn_failure() {
+        let manager = RustLspManager::new("rust-analyzer", None);
+        manager
+            .start_at_launch("rust-analyzer".into(), Err(anyhow!("invalid root")))
+            .await;
+        let status = manager.status().await;
+        assert_eq!(status.state, RustLspState::Error);
+        assert_eq!(status.message.as_deref(), Some("invalid root"));
+
+        let command = format!("vybrid-missing-lsp-{}", uuid::Uuid::new_v4());
+        manager
+            .start_at_launch(command.clone(), Ok(std::env::current_dir().unwrap()))
+            .await;
+        let task = manager.inner.startup.lock().await.take().unwrap();
+        timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = manager.status().await;
+        assert_eq!(status.state, RustLspState::Error);
+        assert!(status.message.unwrap().contains(&command));
+        assert!(manager.inner.process.lock().await.is_none());
+    }
 
     #[tokio::test]
     async fn editing_an_open_document_sends_a_versioned_change() {

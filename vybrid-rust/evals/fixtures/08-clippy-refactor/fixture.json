@@ -1,0 +1,9 @@
+{
+  "id": "08-clippy-refactor",
+  "title": "Clippy refactor: needless clones and manual combinators",
+  "scenario": 8,
+  "grade_commands": [
+    ["cargo", "test", "--offline"],
+    ["cargo", "clippy", "--offline", "--all-targets", "--", "-D", "warnings"]
+  ]
+}

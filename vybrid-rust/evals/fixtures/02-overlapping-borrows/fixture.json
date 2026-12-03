@@ -1,0 +1,6 @@
+{
+  "id": "02-overlapping-borrows",
+  "title": "Overlapping borrows (E0502) in a stock transfer",
+  "scenario": 2,
+  "grade_commands": [["cargo", "test", "--offline"]]
+}

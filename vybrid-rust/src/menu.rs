@@ -26,16 +26,15 @@ fn saved_env_locations(config: &Config) -> String {
 }
 
 pub(crate) fn resolve_rust_lsp_root(config: &Config) -> Result<std::path::PathBuf> {
-    let root = config
-        .rust_lsp_root
-        .clone()
-        .unwrap_or(std::env::current_dir().context("Could not resolve current directory")?);
-    if root.is_absolute() {
-        Ok(root)
-    } else {
-        Ok(std::env::current_dir()
-            .context("Could not resolve current directory")?
-            .join(root))
+    match config.rust_lsp_root.as_deref() {
+        Some(root) if root.is_absolute() => Ok(root.to_path_buf()),
+        root => {
+            let cwd = std::env::current_dir().context("Could not resolve current directory")?;
+            Ok(match root {
+                Some(root) => cwd.join(root),
+                None => cwd,
+            })
+        }
     }
 }
 

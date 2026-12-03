@@ -8,7 +8,7 @@ use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::io::{self, Write};
+use std::io;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -176,7 +176,7 @@ impl ChatPrompt {
             }
         } else {
             print!("{} ", style(LABEL).magenta().bold());
-            io::stdout().flush()?;
+            crate::stdio::flush_stdout();
             let mut line = String::new();
             let bytes = io::stdin().read_line(&mut line)?;
             Ok((bytes > 0).then_some(line))
