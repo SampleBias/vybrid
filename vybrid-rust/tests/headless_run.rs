@@ -1,0 +1,1083 @@
+//! End-to-end tests of `vybrid run` against a scripted local provider.
+//!
+//! Each test starts the real binary with its own home directory. The lifecycle
+//! tests run real Cargo gates on a small generated crate and a real verifier process.
+
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use vybrid::lifecycle::VERIFIER_SYSTEM_PROMPT;
+
+const USAGE_PER_REQUEST: u64 = 120;
+
+const BASELINE_LIB: &str = "\
+/// Returns the larger of two values.
+pub fn larger(a: i32, b: i32) -> i32 {
+    a.max(b)
+}
+";
+
+/// Passes fmt, check and clippy; its test fails because the upper bound is wrong.
+const BUGGY_LIB: &str = "\
+/// Returns the larger of two values.
+pub fn larger(a: i32, b: i32) -> i32 {
+    a.max(b)
+}
+
+/// Clamps a value to the range 0 to 100.
+pub fn clamp_percent(value: i32) -> u8 {
+    value.clamp(0, 10) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_to_the_percent_range() {
+        assert_eq!(clamp_percent(-5), 0);
+        assert_eq!(clamp_percent(250), 100);
+    }
+}
+";
+
+/// `BUGGY_LIB` with the bound corrected: passes all four gates.
+fn fixed_lib() -> &'static str {
+    BUGGY_LIB.replace("clamp(0, 10)", "clamp(0, 100)").leak()
+}
+
+/// Passes all four gates. Its ignored test writes a file into the project,
+/// which the gates never run and a verifier may.
+fn lib_with_a_writing_test() -> &'static str {
+    format!(
+        "{BASELINE_LIB}
+#[cfg(test)]
+mod tests {{
+    #[test]
+    #[ignore]
+    fn writes_a_file() {{
+        std::fs::write(\"written_by_a_test.txt\", \"x\").unwrap();
+    }}
+}}
+"
+    )
+    .leak()
+}
+
+enum Reply {
+    Text(&'static str),
+    Tool(&'static str, Value),
+    /// Hold the request open for this long, then drop it without an answer.
+    Stall(std::time::Duration),
+}
+
+fn write_lib(content: &str) -> Reply {
+    Reply::Tool(
+        "create_file",
+        json!({"path": "src/lib.rs", "content": content}),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    Implementer,
+    Verifier,
+}
+
+/// A local OpenAI-compatible endpoint that answers each agent from its own script.
+struct Provider {
+    base_url: String,
+    requests: Arc<Mutex<Vec<(Agent, Value)>>>,
+}
+
+impl Provider {
+    fn start(implementer: Vec<Reply>, verifier: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let mut implementer = VecDeque::from(implementer);
+        let mut verifier = VecDeque::from(verifier);
+        std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                let Some(request) = read_json_request(&mut stream) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                };
+                let agent = if request["messages"][0]["content"] == VERIFIER_SYSTEM_PROMPT {
+                    Agent::Verifier
+                } else {
+                    Agent::Implementer
+                };
+                let reply = match agent {
+                    Agent::Implementer => implementer.pop_front(),
+                    Agent::Verifier => verifier.pop_front(),
+                };
+                seen.lock().unwrap().push((agent, request));
+                let (status, content_type, body) = match reply {
+                    Some(Reply::Stall(time)) => {
+                        std::thread::sleep(time);
+                        continue;
+                    }
+                    Some(reply) => ("200 OK", "text/event-stream", sse(&reply, number)),
+                    None => (
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error": {"message": "the scripted provider has no reply left"}})
+                            .to_string(),
+                    ),
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        Self { base_url, requests }
+    }
+
+    fn requests(&self, agent: Agent) -> Vec<Value> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(sender, _)| *sender == agent)
+            .map(|(_, request)| request.clone())
+            .collect()
+    }
+}
+
+fn read_json_request(stream: &mut TcpStream) -> Option<Value> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let count = stream.read(&mut buffer).ok()?;
+        if count == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buffer[..count]);
+        let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&request[..end]).into_owned();
+        let length: usize = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())?
+        })?;
+        if request.len() >= end + 4 + length {
+            return serde_json::from_slice(&request[end + 4..end + 4 + length]).ok();
+        }
+    }
+}
+
+fn sse(reply: &Reply, number: usize) -> String {
+    let (delta, finish) = match reply {
+        Reply::Text(text) => (json!({"content": text}), "stop"),
+        Reply::Tool(name, arguments) => (
+            json!({"tool_calls": [{
+                "index": 0,
+                "id": format!("call_{number}"),
+                "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()},
+            }]}),
+            "tool_calls",
+        ),
+        Reply::Stall(_) => unreachable!("a stalled request gets no reply"),
+    };
+    let chunk = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+    let usage = json!({"choices": [], "usage": {
+        "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": USAGE_PER_REQUEST,
+    }});
+    format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+}
+
+/// A scratch home directory and project, removed when the test ends.
+struct Sandbox {
+    root: PathBuf,
+    home: PathBuf,
+    project: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("vybrid-e2e-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let project = root.join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        Self {
+            root,
+            home,
+            project,
+        }
+    }
+
+    /// A Cargo library crate, committed to a new git repository when `git` is set.
+    fn with_crate(git: bool) -> Self {
+        let sandbox = Self::new();
+        let write = |path: &str, content: &str| {
+            let path = sandbox.project.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("src/lib.rs", BASELINE_LIB);
+        write(".gitignore", "/target\n");
+        if git {
+            for args in [
+                vec!["init", "-q"],
+                vec!["add", "-A"],
+                vec![
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "baseline",
+                ],
+            ] {
+                let status = Command::new("git")
+                    .args(&args)
+                    .current_dir(&sandbox.project)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            }
+        }
+        sandbox
+    }
+
+    fn report_path(&self) -> PathBuf {
+        self.root.join("report.json")
+    }
+
+    fn lib(&self) -> String {
+        std::fs::read_to_string(self.project.join("src/lib.rs")).unwrap()
+    }
+
+    fn command(&self, provider: Option<&Provider>) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vybrid"));
+        command
+            .current_dir(&self.project)
+            .env("HOME", &self.home)
+            // Keeps the repository's own `.env` out of the run.
+            .env("VYBRID_ROOT", &self.home)
+            .env("VYBRID_RUST_LSP_ENABLED", "false")
+            .env("VYBRID_GROQ_JEV_ROUTING", "false")
+            .env_remove("GROQ_API_KEY")
+            .env_remove("VYBRID_GATES")
+            .env_remove("VYBRID_VERIFIER_MODEL")
+            .env_remove("VYBRID_UT_MAX_REPAIRS")
+            .env_remove("VYBRID_VERIFIER_TIMEOUT_SECS")
+            .env_remove("VYBRID_MAX_TOOL_ROUNDS")
+            .stdin(Stdio::null());
+        // Rustup finds its toolchains through the home directory replaced above.
+        if let Some(real_home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for (name, directory) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
+                if std::env::var_os(name).is_none() {
+                    command.env(name, real_home.join(directory));
+                }
+            }
+        }
+        match provider {
+            Some(provider) => command
+                .env("VYBRID_LLM_PROVIDER", "lmstudio")
+                .env("LM_STUDIO_BASE_URL", &provider.base_url)
+                .env("LM_STUDIO_MODEL", "scripted-model"),
+            None => command.env("VYBRID_LLM_PROVIDER", "groq"),
+        };
+        command
+    }
+
+    fn report(&self) -> Value {
+        read_json(&self.report_path())
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn read_json(path: &Path) -> Value {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn run(command: &mut Command) -> Output {
+    let output = command.output().unwrap();
+    // Shown only when the test fails.
+    println!(
+        "exit: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn run_with_input(command: &mut Command, input: &str) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    println!(
+        "exit: {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn tool_names(request: &Value) -> Vec<&str> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn last_message(request: &Value) -> &Value {
+    request["messages"].as_array().unwrap().last().unwrap()
+}
+
+fn user_text(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn usage_and_configuration_errors_exit_with_code_two() {
+    let sandbox = Sandbox::new();
+    let unknown_flag = run(sandbox.command(None).args(["run", "--bogus", "task"]));
+    assert_eq!(unknown_flag.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unknown_flag.stderr).contains("Usage:"));
+
+    let no_task = run(sandbox.command(None).arg("run"));
+    assert_eq!(no_task.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&no_task.stderr).contains("no task given"));
+
+    let report = sandbox.report_path();
+    let no_provider = run(sandbox
+        .command(None)
+        .args(["run", "--report"])
+        .arg(&report)
+        .arg("task"));
+    assert_eq!(no_provider.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&no_provider.stderr).contains("not configured"));
+    assert!(!report.exists());
+
+    let bad_gates = run(sandbox
+        .command(None)
+        .env("VYBRID_GATES", "fmt,lint")
+        .args(["run", "task"]));
+    assert_eq!(bad_gates.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_gates.stderr).contains("unknown gate `lint`"));
+
+    // An option before `run` must not start a session that waits for input.
+    let misplaced = run(sandbox.command(None).args(["--ut", "run", "task"]));
+    assert_eq!(misplaced.status.code(), Some(2));
+    let help = run(sandbox.command(None).args(["run", "--help"]));
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Run options:"));
+
+    // A report that cannot be written is found before any tokens are spent.
+    let provider = Provider::start(vec![Reply::Text("Done.")], vec![]);
+    std::fs::write(sandbox.root.join("file"), "").unwrap();
+    let unwritable = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--report"])
+        .arg(sandbox.root.join("file/report.json"))
+        .arg("task"));
+    assert_eq!(unwritable.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&unwritable.stderr).contains("cannot be written"));
+    assert!(provider.requests(Agent::Implementer).is_empty());
+}
+
+#[test]
+fn run_reports_the_final_message_and_token_ledger() {
+    let sandbox = Sandbox::new();
+    let provider = Provider::start(
+        vec![
+            Reply::Tool(
+                "create_file",
+                json!({"path": "note.txt", "content": "hello\n"}),
+            ),
+            Reply::Text("Created note.txt."),
+        ],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Create note.txt containing hello."));
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(sandbox.project.join("note.txt")).unwrap(),
+        "hello\n"
+    );
+    let report = sandbox.report();
+    assert_eq!(report["schema"], 1);
+    assert_eq!(report["role"], "implementer");
+    assert_eq!(report["provider"], "lmstudio");
+    assert_eq!(report["model"], "scripted-model");
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["error"], Value::Null);
+    assert_eq!(report["final_message"], "Created note.txt.");
+    assert_eq!(report["lifecycle"], Value::Null);
+    let ledger = &report["ledger"];
+    assert_eq!(ledger["requests"], 2);
+    assert_eq!(ledger["usage_missing_requests"], 0);
+    assert_eq!(ledger["prompt_tokens"], 200);
+    assert_eq!(ledger["completion_tokens"], 40);
+    assert_eq!(ledger["total_tokens"], 2 * USAGE_PER_REQUEST);
+    assert_eq!(report["tokens_all_agents"], 2 * USAGE_PER_REQUEST);
+    assert_eq!(ledger["tool_calls"], 1);
+    assert_eq!(ledger["tool_failures"], 0);
+    assert_eq!(ledger["tools"]["create_file"]["calls"], 1);
+
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 2);
+    assert!(tool_names(&requests[0]).contains(&"edit_file"));
+    // The request prefix must not change between rounds, or the provider's prompt cache misses.
+    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
+    assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
+    assert!(user_text(&requests[0]).contains("Create note.txt containing hello."));
+}
+
+#[test]
+fn a_provider_error_is_reported_and_exits_with_code_one() {
+    let sandbox = Sandbox::new();
+    let provider = Provider::start(vec![], vec![]);
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Do anything."));
+
+    assert_eq!(output.status.code(), Some(1));
+    let report = sandbox.report();
+    assert_eq!(report["status"], "error");
+    assert!(report["error"]
+        .as_str()
+        .is_some_and(|error| !error.is_empty()));
+    assert_eq!(report["final_message"], Value::Null);
+}
+
+#[test]
+fn the_round_limit_ends_in_a_summary_without_prompting() {
+    let sandbox = Sandbox::with_crate(false);
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("read_file", json!({"file_path": "src/lib.rs"})),
+            Reply::Text("Read one file; nothing else was done."),
+        ],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--max-rounds", "1", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Inspect the crate."));
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        sandbox.report()["final_message"],
+        "Read one file; nothing else was done."
+    );
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 2);
+    assert!(last_message(&requests[1])["content"]
+        .as_str()
+        .unwrap()
+        .contains("tool-round limit"));
+}
+
+#[test]
+fn the_verifier_role_gets_a_fresh_context_and_cannot_change_files() {
+    let sandbox = Sandbox::with_crate(false);
+    let provider = Provider::start(
+        vec![],
+        vec![
+            write_lib("// overwritten\n"),
+            Reply::Tool(
+                "execute_bash_command",
+                json!({"command": "echo changed > src/lib.rs"}),
+            ),
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "fmt", "extra_args": ["--all"]}),
+            ),
+            // Each of the next four passed an earlier filter and changed files.
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "clippy", "package": "--fix",
+                    "extra_args": ["fixture", "--allow-dirty", "--allow-no-vcs"]}),
+            ),
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "fmt",
+                    "extra_args": ["--all", "--", "src/lib.rs", "--", "--check"]}),
+            ),
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "test", "extra_args": ["--config",
+                    "target.'cfg(unix)'.runner=['sh','-c','echo x > src/written.rs']"]}),
+            ),
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "test", "extra_args": ["--", "--logfile", "src/lib.rs"]}),
+            ),
+            Reply::Text("VERDICT: BLOCKED\nSUMMARY: Nothing was reviewed."),
+        ],
+    );
+    let output = run_with_input(
+        sandbox
+            .command(Some(&provider))
+            .args(["run", "--role", "verifier", "--report"])
+            .arg(sandbox.report_path()),
+        "Review this candidate.",
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(sandbox.lib(), BASELINE_LIB);
+    assert!(!sandbox.project.join("src/written.rs").exists());
+    assert!(
+        !sandbox.project.join("target").exists(),
+        "no cargo command ran"
+    );
+    let report = sandbox.report();
+    assert_eq!(report["role"], "verifier");
+    assert_eq!(report["ledger"]["tool_calls"], 7);
+    assert_eq!(report["ledger"]["tool_failures"], 7);
+
+    let requests = provider.requests(Agent::Verifier);
+    assert_eq!(requests.len(), 8);
+    assert!(provider.requests(Agent::Implementer).is_empty());
+    let tools = tool_names(&requests[0]);
+    assert!(tools.contains(&"read_file") && tools.contains(&"run_cargo"));
+    // The implementer is offered these, so their absence is the role's doing.
+    let implementer = Provider::start(vec![Reply::Text("Nothing to do.")], vec![]);
+    run(sandbox
+        .command(Some(&implementer))
+        .args(["run", "Do nothing."]));
+    let implementer_requests = implementer.requests(Agent::Implementer);
+    let implementer_tools = tool_names(&implementer_requests[0]);
+    for forbidden in [
+        "edit_file",
+        "create_file",
+        "create_multiple_files",
+        "execute_bash_command",
+    ] {
+        assert!(!tools.contains(&forbidden), "{forbidden} was offered");
+        assert!(implementer_tools.contains(&forbidden), "{forbidden}");
+    }
+    // Only the system prompt and the review request: no project context or memory.
+    let first = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1]["content"], "Review this candidate.");
+    for (index, request) in requests.iter().enumerate().skip(1) {
+        let expected = if index <= 2 {
+            "not available to the verifier role"
+        } else {
+            "is not allowed"
+        };
+        let result = last_message(request);
+        assert_eq!(result["role"], "tool");
+        assert!(
+            result["content"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn tool_commands_cannot_read_the_run_s_standard_input() {
+    let sandbox = Sandbox::new();
+    let input = sandbox.root.join("input.txt");
+    std::fs::write(&input, "TEXT-ON-STDIN\n").unwrap();
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("execute_bash_command", json!({"command": "cat"})),
+            Reply::Text("Done."),
+        ],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .stdin(std::fs::File::open(&input).unwrap())
+        .args(["run", "Run cat."]));
+
+    assert_eq!(output.status.code(), Some(0));
+    let requests = provider.requests(Agent::Implementer);
+    let result = last_message(&requests[1]);
+    assert_eq!(result["role"], "tool");
+    assert!(
+        !result["content"]
+            .as_str()
+            .unwrap()
+            .contains("TEXT-ON-STDIN"),
+        "{result}"
+    );
+}
+
+#[test]
+fn lifecycle_repairs_a_failing_gate_then_accepts_on_a_verifier_pass() {
+    let sandbox = Sandbox::with_crate(true);
+    let fixed = fixed_lib();
+    let provider = Provider::start(
+        vec![
+            write_lib(BUGGY_LIB),
+            Reply::Text("Added clamp_percent with a test."),
+            write_lib(fixed),
+            Reply::Text("Corrected the upper bound."),
+        ],
+        vec![
+            Reply::Tool("read_file", json!({"file_path": "src/lib.rs"})),
+            Reply::Text("The clamp covers both bounds.\n\nVERDICT: PASS\nFINDING: low | testing | src/lib.rs:17 | no test for a value inside the range\nSUMMARY: The change meets the requirements."),
+        ],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent(value: i32) -> u8 that clamps to 0..=100, with a test."));
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(sandbox.lib(), fixed);
+    let report = sandbox.report();
+    let lifecycle = &report["lifecycle"];
+    assert_eq!(lifecycle["decision"], "ACCEPT");
+    assert_eq!(lifecycle["state"], "READY_FOR_HUMAN_TESTING");
+    assert_eq!(lifecycle["score"], 99);
+    assert_eq!(lifecycle["repairs"], 1);
+    assert_ne!(lifecycle["baseline"], lifecycle["candidate"]);
+    let gates = lifecycle["gates"].as_array().unwrap();
+    assert_eq!(gates.len(), 4);
+    assert!(
+        gates.iter().all(|gate| gate["status"] == "PASS"),
+        "{gates:?}"
+    );
+    let review = &lifecycle["review"];
+    assert_eq!(review["verdict"], "PASS");
+    assert_eq!(review["independence"], "same-model-fresh-context");
+    assert_eq!(review["model"], "scripted-model");
+    assert_eq!(review["findings"][0]["severity"], "low");
+    assert_eq!(review["tokens"], 2 * USAGE_PER_REQUEST);
+    assert_eq!(lifecycle["verifier_tokens"], 2 * USAGE_PER_REQUEST);
+    assert_eq!(report["ledger"]["total_tokens"], 4 * USAGE_PER_REQUEST);
+    assert_eq!(report["tokens_all_agents"], 6 * USAGE_PER_REQUEST);
+    assert_eq!(report["final_message"], "Corrected the upper bound.");
+
+    let evidence = read_json(Path::new(lifecycle["evidence"].as_str().unwrap()));
+    assert_eq!(evidence["decision"], "ACCEPT");
+    assert!(Path::new(review["log"].as_str().unwrap()).is_file());
+
+    let implementer = provider.requests(Agent::Implementer);
+    assert_eq!(implementer.len(), 4);
+    // The repair turn is told which gate failed and sees the failing test's output.
+    let repair = last_message(&implementer[2])["content"].as_str().unwrap();
+    assert!(repair.contains("gate `test` failed"), "{repair}");
+    assert!(repair.contains("clamps_to_the_percent_range"), "{repair}");
+    assert!(user_text(&implementer[0]).contains("[Vybrid lifecycle]"));
+
+    // The verifier was not started until the gates passed, and it saw the final diff.
+    let verifier = provider.requests(Agent::Verifier);
+    assert_eq!(verifier.len(), 2);
+    let request = verifier[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        request.contains("+    value.clamp(0, 100) as u8"),
+        "{request}"
+    );
+    assert!(request.contains("fmt pass, check pass, clippy pass, test pass"));
+    assert!(request.contains(lifecycle["candidate"].as_str().unwrap()));
+    assert!(!tool_names(&verifier[0]).contains(&"edit_file"));
+
+    // Nothing was staged or committed on the user's behalf.
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&sandbox.project)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains(" M src/lib.rs"));
+}
+
+#[test]
+fn lifecycle_rejects_on_a_verifier_failure_when_no_repair_turn_is_left() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            write_lib("/// Returns the larger of two values.\npub fn larger(a: i32, b: i32) -> i32 {\n    a.min(b)\n}\n"),
+            Reply::Text("Simplified larger."),
+        ],
+        vec![Reply::Text(
+            "VERDICT: FAIL\nFINDING: high | correctness | src/lib.rs:3 | larger returns the smaller value\nSUMMARY: The change breaks larger.",
+        )],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .env("VYBRID_UT_MAX_REPAIRS", "0")
+        .env("VYBRID_VERIFIER_MODEL", "second-model")
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Simplify larger without changing its behavior."));
+
+    assert_eq!(output.status.code(), Some(1));
+    let report = sandbox.report();
+    let lifecycle = &report["lifecycle"];
+    assert_eq!(lifecycle["decision"], "REJECT");
+    assert_eq!(lifecycle["state"], "REPAIR");
+    assert_eq!(lifecycle["score"], 90);
+    assert_eq!(lifecycle["repairs"], 0);
+    let reasons = lifecycle["reasons"].to_string();
+    assert!(reasons.contains("the verifier failed the candidate"));
+    assert!(reasons.contains("high finding at src/lib.rs:3"));
+    assert_eq!(lifecycle["review"]["independence"], "different-model");
+    assert_eq!(lifecycle["review"]["model"], "second-model");
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["model"], "scripted-model");
+    let verifier = provider.requests(Agent::Verifier);
+    assert_eq!(verifier.len(), 1);
+    assert_eq!(verifier[0]["model"], "second-model");
+    assert_eq!(
+        provider.requests(Agent::Implementer)[0]["model"],
+        "scripted-model"
+    );
+    // The first gate run wrote Cargo.lock. The gates ran again on the tree that
+    // then held still, and the lock file is part of the candidate under review.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("the gates changed the working tree; running them again"));
+    let request = verifier[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(request.contains("b/Cargo.lock"), "{request}");
+}
+
+#[test]
+fn the_verifier_runs_on_the_model_given_with_the_model_option() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![write_lib(fixed_lib()), Reply::Text("Added clamp_percent.")],
+        vec![Reply::Text("VERDICT: PASS\nSUMMARY: Requirements met.")],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--ut", "--model", "requested-model", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent."));
+
+    assert_eq!(output.status.code(), Some(0));
+    for agent in [Agent::Implementer, Agent::Verifier] {
+        for request in provider.requests(agent) {
+            assert_eq!(request["model"], "requested-model", "{agent:?}");
+        }
+    }
+    let report = sandbox.report();
+    assert_eq!(report["model"], "requested-model");
+    let review = &report["lifecycle"]["review"];
+    assert_eq!(review["model"], "requested-model");
+    assert_eq!(review["independence"], "same-model-fresh-context");
+}
+
+#[test]
+fn a_finding_deep_in_a_long_verifier_reply_still_rejects() {
+    let sandbox = Sandbox::with_crate(true);
+    let filler = "The implementation was read line by line.\n".repeat(120);
+    let reply = format!(
+        "VERDICT: PASS\n{filler}FINDING: critical | security | src/lib.rs:9 | the cast can truncate\n{filler}SUMMARY: Requirements met."
+    );
+    assert!(reply.len() > 10_000);
+    let provider = Provider::start(
+        vec![write_lib(fixed_lib()), Reply::Text("Added clamp_percent.")],
+        vec![Reply::Text(reply.leak())],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .env("VYBRID_UT_MAX_REPAIRS", "0")
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent."));
+
+    assert_eq!(output.status.code(), Some(1));
+    let lifecycle = &sandbox.report()["lifecycle"];
+    assert_eq!(lifecycle["decision"], "REJECT");
+    assert_eq!(lifecycle["review"]["findings"][0]["severity"], "critical");
+}
+
+/// `VYBRID_GATES` narrows the gates after a normal turn's edits. Acceptance
+/// always needs all four, or code that does not compile could be accepted.
+#[test]
+fn lifecycle_runs_every_gate_and_skips_lints_and_tests_when_the_build_fails() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            write_lib("/// Returns the larger of two values.\npub fn larger(a: i32, b: i32) -> i32 {\n    a.max(undefined_name)\n}\n"),
+            Reply::Text("Simplified larger."),
+        ],
+        vec![Reply::Text("VERDICT: PASS\nSUMMARY: Requirements met.")],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .env("VYBRID_GATES", "fmt")
+        .env("VYBRID_UT_MAX_REPAIRS", "0")
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Simplify larger."));
+
+    assert_eq!(output.status.code(), Some(1));
+    let lifecycle = &sandbox.report()["lifecycle"];
+    assert_eq!(lifecycle["decision"], "REJECT");
+    let statuses: Vec<_> = lifecycle["gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|gate| {
+            (
+                gate["gate"].as_str().unwrap(),
+                gate["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("fmt", "PASS"),
+            ("check", "FAIL"),
+            ("clippy", "SKIPPED"),
+            ("test", "SKIPPED")
+        ]
+    );
+    assert_eq!(lifecycle["reasons"], json!(["gate `check` failed"]));
+    assert!(provider.requests(Agent::Verifier).is_empty());
+}
+
+struct BlockedRun {
+    report: Value,
+    verifier_requests: usize,
+}
+
+/// Run the lifecycle with all four gates and expect a BLOCKED decision for `reason`.
+fn blocked_run(
+    git: bool,
+    implementer_lib: Option<&'static str>,
+    verifier: Vec<Reply>,
+    environment: &[(&str, &str)],
+    reason: &str,
+) -> BlockedRun {
+    let sandbox = Sandbox::with_crate(git);
+    let mut implementer: Vec<Reply> = implementer_lib.map(write_lib).into_iter().collect();
+    implementer.push(Reply::Text("Done."));
+    let implementer_tokens = implementer.len() as u64 * USAGE_PER_REQUEST;
+    let provider = Provider::start(implementer, verifier);
+    let output = run(sandbox
+        .command(Some(&provider))
+        .envs(environment.iter().copied())
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent."));
+
+    assert_eq!(output.status.code(), Some(3));
+    let report = sandbox.report();
+    let lifecycle = &report["lifecycle"];
+    assert_eq!(lifecycle["decision"], "BLOCKED");
+    assert_eq!(lifecycle["state"], "VERIFYING");
+    assert_eq!(lifecycle["score"], Value::Null);
+    assert_eq!(lifecycle["repairs"], 0);
+    let reasons = lifecycle["reasons"].to_string();
+    assert!(reasons.contains(reason), "{reasons}");
+    assert_eq!(report["ledger"]["total_tokens"], implementer_tokens);
+    assert_eq!(
+        report["tokens_all_agents"].as_u64().unwrap(),
+        implementer_tokens + lifecycle["verifier_tokens"].as_u64().unwrap()
+    );
+    BlockedRun {
+        verifier_requests: provider.requests(Agent::Verifier).len(),
+        report,
+    }
+}
+
+#[test]
+fn lifecycle_blocks_outside_a_git_work_tree() {
+    let run = blocked_run(false, Some(fixed_lib()), vec![], &[], "not a git work tree");
+    // Without a candidate to identify, no verifier tokens are spent.
+    assert_eq!(run.verifier_requests, 0);
+    assert_eq!(run.report["lifecycle"]["review"], Value::Null);
+}
+
+/// The gates would write Cargo.lock here, which must not pass for the
+/// implementer's work, so the comparison is made before they run.
+#[test]
+fn lifecycle_blocks_when_the_implementer_changed_no_files() {
+    let run = blocked_run(true, None, vec![], &[], "changed no files");
+    assert_eq!(run.verifier_requests, 0);
+    let lifecycle = &run.report["lifecycle"];
+    assert_eq!(lifecycle["gates"], json!([]));
+    assert_eq!(lifecycle["candidate"], lifecycle["baseline"]);
+}
+
+#[test]
+fn lifecycle_blocks_on_a_verifier_error_and_still_counts_its_tokens() {
+    let run = blocked_run(
+        true,
+        Some(fixed_lib()),
+        // The verifier's second request gets a provider error.
+        vec![Reply::Tool("read_file", json!({"file_path": "src/lib.rs"}))],
+        &[],
+        "no reply left",
+    );
+    assert_eq!(run.verifier_requests, 2);
+    let lifecycle = &run.report["lifecycle"];
+    assert_eq!(lifecycle["verifier_tokens"], USAGE_PER_REQUEST);
+    assert_eq!(lifecycle["review"]["tokens"], USAGE_PER_REQUEST);
+    assert_eq!(lifecycle["review"]["model"], "scripted-model");
+}
+
+#[test]
+fn lifecycle_blocks_when_the_tree_changes_during_verification() {
+    let run = blocked_run(
+        true,
+        Some(lib_with_a_writing_test()),
+        vec![
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "test", "extra_args": ["--", "--ignored"]}),
+            ),
+            Reply::Text("VERDICT: PASS\nSUMMARY: The change meets the requirements."),
+        ],
+        &[],
+        "changed while the verifier ran",
+    );
+    assert_eq!(run.verifier_requests, 2);
+    assert_eq!(run.report["lifecycle"]["review"]["verdict"], "PASS");
+}
+
+#[test]
+fn lifecycle_blocks_when_the_verifier_exceeds_its_time_limit() {
+    let run = blocked_run(
+        true,
+        Some(fixed_lib()),
+        vec![Reply::Stall(std::time::Duration::from_secs(20))],
+        &[("VYBRID_VERIFIER_TIMEOUT_SECS", "3")],
+        "timed out after 3s",
+    );
+    assert_eq!(run.verifier_requests, 1);
+}
+
+/// What the gates and the verifier said about an earlier candidate does not
+/// describe the files a failed repair turn left behind.
+#[test]
+fn a_failed_repair_turn_reports_no_earlier_evaluation() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![write_lib(BUGGY_LIB), Reply::Text("Added clamp_percent.")],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent."));
+
+    assert_eq!(output.status.code(), Some(3));
+    let report = sandbox.report();
+    assert_eq!(report["status"], "error");
+    let lifecycle = &report["lifecycle"];
+    assert_eq!(lifecycle["decision"], "BLOCKED");
+    assert_eq!(lifecycle["state"], "IMPLEMENTING");
+    assert_eq!(lifecycle["repairs"], 1);
+    assert_eq!(lifecycle["gates"], json!([]));
+    assert_eq!(lifecycle["candidate"], Value::Null);
+    assert_eq!(lifecycle["review"], Value::Null);
+    assert!(lifecycle["reasons"]
+        .to_string()
+        .contains("the implementer turn failed"));
+}
+
+#[test]
+fn the_interactive_session_gates_edits_and_runs_the_ut_command() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            Reply::Tool(
+                "edit_file",
+                json!({"path": "src/lib.rs", "original_snippet": "a.max(b)",
+                    "new_snippet": "b.max(a)", "dry_run": true}),
+            ),
+            Reply::Text("Previewed an edit."),
+            write_lib("pub fn larger(a: i32, b: i32) -> i32 {a.max(b)}\n"),
+            Reply::Text("Shortened larger."),
+            write_lib("pub fn larger(a: i32, b: i32) -> i32 {\n    a.max(b)\n}\n"),
+            Reply::Text("Formatted larger."),
+        ],
+        vec![Reply::Text(
+            "VERDICT: PASS\nSUMMARY: The file is formatted.",
+        )],
+    );
+    let output = run_with_input(
+        sandbox.command(Some(&provider)).env("VYBRID_GATES", "fmt"),
+        "Preview an edit.\nShorten larger.\n/ut Format the crate.\n/ut\n",
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `VYBRID_GATES` picks the gates after a normal turn's edit. The preview
+    // wrote nothing, so only the second turn started them.
+    let post_edit_gates: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("gates:"))
+        .collect();
+    assert_eq!(post_edit_gates, ["gates: fmt FAIL"]);
+    // The lifecycle ignores that setting.
+    assert!(stdout.contains("[lifecycle] gates: fmt pass, check pass, clippy pass, test pass"));
+    assert!(stdout.contains("Lifecycle: ACCEPT (score 100, 0 repair turn(s))"));
+    assert!(stdout.contains("Usage: /ut <task>"));
+
+    let implementer = provider.requests(Agent::Implementer);
+    assert_eq!(implementer.len(), 6);
+    let preview = last_message(&implementer[1])["content"].as_str().unwrap();
+    assert!(preview.contains("Dry run: no file written."), "{preview}");
+    let implementer = &implementer[2..];
+    // The gate failure after the second turn's edit reaches the model on the next turn.
+    let next_turn = user_text(&implementer[2]);
+    assert!(next_turn.contains("[Vybrid gates]"), "{next_turn}");
+    assert!(next_turn.contains("cargo fmt --all --check"));
+    assert!(next_turn.contains("[Vybrid lifecycle: implement]"));
+    assert_eq!(provider.requests(Agent::Verifier).len(), 1);
+}

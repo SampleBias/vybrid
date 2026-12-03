@@ -19,6 +19,7 @@ pub struct ToolRuntime {
     pub file_read_cache: file_ops::FileReadCache,
     pub output_store: output::ToolOutputStore,
     pub task_id: Option<String>,
+    pub role: crate::role::AgentRole,
 }
 
 #[derive(Debug)]
@@ -65,6 +66,18 @@ pub fn is_read_only_tool(name: &str) -> bool {
     )
 }
 
+/// Whether a successful call changed project files. Shell commands are not
+/// included: most do not edit files, and there is no cheap way to tell. A
+/// dry-run edit writes nothing.
+pub fn tool_edits_files(name: &str, arguments: &str) -> bool {
+    match name {
+        "edit_file" => !serde_json::from_str::<Value>(arguments)
+            .is_ok_and(|args| args["dry_run"].as_bool() == Some(true)),
+        "create_file" | "create_multiple_files" | "create_project_structure" => true,
+        _ => false,
+    }
+}
+
 /// Execute a tool by name with given arguments
 pub async fn execute_tool(name: &str, arguments: &str) -> Result<String> {
     let runtime = ToolRuntime::default();
@@ -87,7 +100,10 @@ pub async fn execute_tool_outcome(
     runtime: &ToolRuntime,
 ) -> Result<ToolOutcome> {
     let started = std::time::Instant::now();
-    let result = execute_tool_scheduled(name, arguments, runtime).await;
+    let result = match runtime.role.check_call(name, arguments) {
+        Ok(()) => execute_tool_scheduled(name, arguments, runtime).await,
+        Err(message) => Err(anyhow!(message)),
+    };
     crate::metrics::tool(
         runtime.task_id.as_deref(),
         name,

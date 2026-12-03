@@ -255,6 +255,11 @@ impl Conversation {
         self.pinned.contains_key(key)
     }
 
+    /// Stop carrying a snapshot through compaction. Its message stays in history.
+    pub fn release_context_snapshot(&mut self, key: &str) {
+        self.pinned.remove(key);
+    }
+
     fn missing_pins(&self, floor: usize) -> Vec<&Message> {
         let tail = &self.messages[floor.min(self.messages.len())..];
         let mut missing: Vec<&Message> = Vec::new();
@@ -572,6 +577,20 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_released_snapshot_is_no_longer_carried_through_compaction() {
+        let mut conversation = Conversation::new("system");
+        assert!(conversation.set_context_snapshot("lifecycle", "requirements"));
+        assert!(!conversation.set_context_snapshot("lifecycle", "requirements"));
+        let end = conversation.messages.len();
+        assert_eq!(conversation.missing_pins(end).len(), 1);
+
+        conversation.release_context_snapshot("lifecycle");
+        assert!(conversation.missing_pins(end).is_empty());
+        assert!(!conversation.has_context_snapshot("lifecycle"));
+        assert_eq!(conversation.messages.len(), end);
+    }
 
     #[test]
     fn tool_results_preserve_the_presented_range() {

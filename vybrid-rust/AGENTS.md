@@ -386,6 +386,20 @@ data: {"id":"...","choices":[{"index":0,"delta":{"reasoning_content":"..."}}]}
 data: [DONE]
 ```
 
+## Headless Runs and the Task Lifecycle
+
+- `src/cli.rs` parses arguments, `src/headless.rs` implements `vybrid run`, `src/ut.rs` orchestrates the lifecycle, and `src/lifecycle.rs` holds the decision logic, gates, git snapshots and the verifier process. `headless.rs` and `ut.rs` are binary-only because they call `run_turn` in `main.rs`; the other modules are also exported from `lib.rs`.
+- `run_turn` in `main.rs` is the one implementation of an agent turn. The REPL, `vybrid run` and the lifecycle all call it. Do not add a second loop.
+- The interface of `vybrid run` (options, exit codes, report fields) is `evals/headless-run-contract.md`. Change the contract, `tests/headless_run.rs` and the benchmark runner together.
+- A role (`src/role.rs`) fixes the tool set for a whole process, which keeps the cached request prefix stable. `execute_tool_outcome` also rejects calls outside the role, because a model can name a tool it was not offered. A new tool is unavailable to the verifier until it is added to `ToolProfile::Verify`; add it only if it cannot write files.
+- The verifier's `run_cargo` arguments are checked against allow-lists in `role.rs`. Do not filter for dangerous arguments instead: Cargo and the test binary have options that write files or run commands. The lifecycle's before-and-after snapshot comparison is what guarantees the verifier left the candidate alone.
+- `lifecycle::assess` decides acceptance. Model text never does. Failures reject (a failed gate, a `FAIL` verdict, a critical or high finding), then missing evidence blocks, then the score threshold applies, in that order. A gate that is absent from the results is missing evidence. Verifier output that does not follow the format is `BLOCKED`.
+- The lifecycle runs `Gate::ALL`. `VYBRID_GATES` selects only the gates after an interactive turn's edits.
+- `ACCEPT` maps to `READY_FOR_HUMAN_TESTING`. The lifecycle has no completed state and must not stage, commit or push.
+- `lifecycle::snapshot` builds the candidate tree in a temporary index and recurses into nested git repositories. Never write to a user's index.
+- The verifier is always started with an explicit `--model`, and the report's independence label comes from comparing the two model IDs.
+- After changing any of this, run `python3 evals/check_lifecycle_safeguards.py` from `vybrid-rust/`. It removes each safeguard in turn, in a copy of the sources, and expects a test to fail.
+
 ## Development Workflow
 
 ### Adding a New Tool
