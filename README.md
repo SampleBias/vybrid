@@ -397,7 +397,7 @@ When Jev routing is enabled, `jev` shows the elapsed time while it selects a mod
 Run **`/help`** in the REPL for the full list. Example:
 
 <p align="center">
-  <img src="assets/vybrid-help-menu.png" alt="Vybrid /help menu showing general, project docs, skills, and context commands" width="920" />
+  <img src="assets/vybrid-tui.png" alt="Vybrid terminal interface with the Rust LSP connected and a prompt ready" width="920" />
 </p>
 
 #### General
