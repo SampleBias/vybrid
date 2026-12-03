@@ -74,10 +74,12 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
     );
 
     if config.rust_lsp_enabled {
-        let root = menu::resolve_rust_lsp_root(&config)?;
-        if let Err(e) = rust_lsp.connect(&config.rust_lsp_command, root).await {
-            ui::print_error(&format!("Rust LSP auto-connect failed: {}", e));
-        }
+        rust_lsp
+            .start_at_launch(
+                config.rust_lsp_command.clone(),
+                menu::resolve_rust_lsp_root(&config),
+            )
+            .await;
     }
 
     if client.is_none() {
@@ -320,12 +322,16 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         tool_runtime.task_id = Some(task_metrics.id.clone());
         let mut task_client = c.with_task_id(&task_metrics.id);
         let groq_catalog = if matches!(config.llm_provider, LlmProvider::Groq) {
-            let mut spinner = ui::SpinnerGuard::status("models");
-            let models =
-                groq_models::fetch_models(config.groq_api_key.as_deref().unwrap_or(""), false)
-                    .await;
-            spinner.finish().await;
-            models.ok()
+            let api_key = config.groq_api_key.as_deref().unwrap_or("");
+            let cached = groq_models::models_for_turn(api_key);
+            if cached.is_none() && (config.jev_enabled() || config.compound_enabled) {
+                let mut spinner = ui::SpinnerGuard::status("models");
+                let catalog = groq_models::fetch_models(api_key, false).await.ok();
+                spinner.finish().await;
+                catalog
+            } else {
+                cached
+            }
         } else {
             None
         };
@@ -377,6 +383,7 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         println!();
     }
 
+    rust_lsp.disconnect().await?;
     run_autodream_idle_consolidation(&memory_store);
 
     Ok(())

@@ -6,7 +6,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 const MODELS_ENDPOINT: &str = "https://api.groq.com/openai/v1/models";
 const CACHE_TTL: i64 = 6 * 3600;
@@ -209,33 +211,29 @@ fn cache_path(api_key: &str) -> Option<PathBuf> {
     )
 }
 
-fn read_cache(path: &Path) -> Option<Vec<GroqModel>> {
-    let cached: ModelsCache = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let age = Utc::now()
-        .signed_duration_since(cached.fetched_at)
-        .num_seconds();
-    (0..CACHE_TTL).contains(&age).then_some(cached.models)
+async fn read_cache(path: &Path) -> Option<ModelsCache> {
+    let cached: ModelsCache = serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()?;
+    let now = Utc::now();
+    (cached.fetched_at <= now && now - cached.fetched_at < chrono::Duration::seconds(CACHE_TTL))
+        .then_some(cached)
 }
 
-fn write_cache(path: &Path, models: &[GroqModel]) -> Result<()> {
+async fn write_cache(path: &Path, cached: &ModelsCache) -> Result<()> {
     let parent = path
         .parent()
         .context("Model cache has no parent directory")?;
-    std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec(cached)?;
+    tokio::fs::create_dir_all(parent).await?;
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let cached = ModelsCache {
-        fetched_at: Utc::now(),
-        models: models.to_vec(),
-    };
-    let result = (|| -> Result<()> {
-        std::fs::write(&temporary, serde_json::to_vec(&cached)?)?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+    let result = async {
+        tokio::fs::write(&temporary, bytes).await?;
+        tokio::fs::rename(&temporary, path).await
     }
-    result
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(temporary).await;
+    }
+    result.context("Could not write Groq model cache")
 }
 
 async fn fetch_at(
@@ -243,14 +241,14 @@ async fn fetch_at(
     endpoint: &str,
     cache: Option<&Path>,
     force_refresh: bool,
-) -> Result<Vec<GroqModel>> {
+) -> Result<ModelsCache> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         anyhow::bail!("Add a Groq API key first.");
     }
-    if !force_refresh {
-        if let Some(models) = cache.and_then(read_cache) {
-            return Ok(models);
+    if let Some(path) = cache.filter(|_| !force_refresh) {
+        if let Some(cached) = read_cache(path).await {
+            return Ok(cached);
         }
     }
     let response = reqwest::Client::builder()
@@ -273,21 +271,112 @@ async fn fetch_at(
         .await
         .context("Invalid Groq model catalog")?
         .data;
+    let cached = ModelsCache {
+        fetched_at: Utc::now(),
+        models,
+    };
     if let Some(path) = cache {
         // A read-only home directory or damaged cache must not break model selection.
-        let _ = write_cache(path, &models);
+        let _ = write_cache(path, &cached).await;
     }
-    Ok(models)
+    Ok(cached)
 }
 
-pub async fn fetch_models(api_key: &str, force_refresh: bool) -> Result<Vec<GroqModel>> {
-    fetch_at(
+type Catalog = Arc<[GroqModel]>;
+const RETRY_DELAY: Duration = Duration::from_secs(30);
+static CATALOG_CACHE: Mutex<Option<CatalogEntry>> = Mutex::const_new(None);
+
+struct CatalogEntry {
+    api_key: String,
+    valid_until: tokio::time::Instant,
+    result: Result<Catalog, String>,
+}
+
+fn cached_result(entry: &Option<CatalogEntry>, api_key: &str) -> Option<Result<Catalog>> {
+    let entry = entry.as_ref()?;
+    if entry.api_key != api_key || entry.valid_until <= tokio::time::Instant::now() {
+        return None;
+    }
+    Some(entry.result.clone().map_err(anyhow::Error::msg))
+}
+
+async fn refresh_catalog(
+    entry: &mut Option<CatalogEntry>,
+    api_key: &str,
+    endpoint: &str,
+    path: Option<&Path>,
+    force_refresh: bool,
+) -> Result<Catalog> {
+    let fetched = fetch_at(api_key, endpoint, path, force_refresh).await;
+    let (result, lifetime) = match fetched {
+        Ok(cached) => {
+            let remaining = (cached.fetched_at + chrono::Duration::seconds(CACHE_TTL) - Utc::now())
+                .to_std()
+                .unwrap_or_default();
+            (Ok(Catalog::from(cached.models)), remaining)
+        }
+        Err(error) => {
+            // A failed explicit refresh should not discard a still-valid catalog.
+            if matches!(cached_result(entry, api_key), Some(Ok(_))) {
+                return Err(error);
+            }
+            (Err(error), RETRY_DELAY)
+        }
+    };
+    *entry = Some(CatalogEntry {
+        api_key: api_key.to_owned(),
+        valid_until: tokio::time::Instant::now() + lifetime,
+        result: result
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|error| format!("{error:#}")),
+    });
+    result
+}
+
+pub async fn fetch_models(api_key: &str, force_refresh: bool) -> Result<Catalog> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        anyhow::bail!("Add a Groq API key first.");
+    }
+    let mut entry = CATALOG_CACHE.lock().await;
+    if !force_refresh {
+        if let Some(result) = cached_result(&entry, api_key) {
+            return result;
+        }
+    }
+    refresh_catalog(
+        &mut entry,
         api_key,
         MODELS_ENDPOINT,
         cache_path(api_key).as_deref(),
         force_refresh,
     )
     .await
+}
+
+pub fn models_for_turn(api_key: &str) -> Option<Catalog> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return None;
+    }
+    let mut entry = CATALOG_CACHE.try_lock().ok()?;
+    if let Some(result) = cached_result(&entry, api_key) {
+        return result.ok();
+    }
+    let api_key = api_key.to_owned();
+    tokio::spawn(async move {
+        let path = cache_path(&api_key);
+        let _ = refresh_catalog(
+            &mut entry,
+            &api_key,
+            MODELS_ENDPOINT,
+            path.as_deref(),
+            false,
+        )
+        .await;
+    });
+    None
 }
 
 /// Select a distinct, verified fallback. If discovery failed or no alternative
@@ -446,22 +535,93 @@ mod tests {
         assert!(!first.to_string_lossy().contains("groq-test-secret"));
     }
 
-    #[test]
-    fn invalid_expired_and_future_caches_are_ignored() {
+    #[tokio::test]
+    async fn invalid_expired_and_future_caches_are_ignored() {
         let directory = TestDirectory::new();
         let path = directory.0.join("models.json");
         std::fs::write(&path, "broken JSON").unwrap();
-        assert!(read_cache(&path).is_none());
+        assert!(read_cache(&path).await.is_none());
         for offset in [-CACHE_TTL - 1, 100] {
             let cache = ModelsCache {
                 fetched_at: Utc::now() + chrono::Duration::seconds(offset),
                 models: fixture(),
             };
             std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
-            assert!(read_cache(&path).is_none());
+            assert!(read_cache(&path).await.is_none());
         }
-        write_cache(&path, &fixture()).unwrap();
-        assert_eq!(read_cache(&path).unwrap().len(), 8);
+        let cached = ModelsCache {
+            fetched_at: Utc::now(),
+            models: fixture(),
+        };
+        write_cache(&path, &cached).await.unwrap();
+        assert_eq!(read_cache(&path).await.unwrap().models.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn ordinary_turns_do_not_wait_for_catalog_refresh() {
+        let mut entry = CATALOG_CACHE.lock().await;
+        assert!(models_for_turn("test-key").is_none());
+        let catalog = Catalog::from(fixture());
+        *entry = Some(CatalogEntry {
+            api_key: "test-key".into(),
+            valid_until: tokio::time::Instant::now() + RETRY_DELAY,
+            result: Ok(catalog.clone()),
+        });
+        drop(entry);
+        assert!(Arc::ptr_eq(
+            &models_for_turn(" test-key ").unwrap(),
+            &catalog
+        ));
+        assert!(models_for_turn(" ").is_none());
+        *CATALOG_CACHE.lock().await = None;
+    }
+
+    #[tokio::test]
+    async fn memory_cache_keeps_disk_expiry_and_isolates_changed_keys() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("models.json");
+        let cached = ModelsCache {
+            fetched_at: Utc::now() - chrono::Duration::seconds(CACHE_TTL - 60),
+            models: fixture(),
+        };
+        write_cache(&path, &cached).await.unwrap();
+        let mut entry = None;
+        let catalog = refresh_catalog(&mut entry, "first-key", "unused", Some(&path), false)
+            .await
+            .unwrap();
+        assert!(
+            entry.as_ref().unwrap().valid_until
+                <= tokio::time::Instant::now() + Duration::from_secs(60)
+        );
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert!(Arc::ptr_eq(
+            &cached_result(&entry, "first-key").unwrap().unwrap(),
+            &catalog
+        ));
+        assert!(cached_result(&entry, "second-key").is_none());
+
+        let (endpoint, server) = serve("503 Service Unavailable", "").await;
+        assert!(
+            refresh_catalog(&mut entry, "first-key", &endpoint, None, true)
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+        assert!(Arc::ptr_eq(
+            &cached_result(&entry, "first-key").unwrap().unwrap(),
+            &catalog
+        ));
+
+        let (endpoint, server) = serve("503 Service Unavailable", "").await;
+        assert!(
+            refresh_catalog(&mut entry, "second-key", &endpoint, None, false)
+                .await
+                .is_err()
+        );
+        server.await.unwrap();
+        assert!(cached_result(&entry, "second-key").unwrap().is_err());
+        entry.as_mut().unwrap().valid_until = tokio::time::Instant::now();
+        assert!(cached_result(&entry, "second-key").is_none());
     }
 
     #[tokio::test]
@@ -473,7 +633,7 @@ mod tests {
         let models = fetch_at(" groq-test-key ", &endpoint, Some(&path), false)
             .await
             .unwrap();
-        assert_eq!(models.len(), 8);
+        assert_eq!(models.models.len(), 8);
         let request = server.await.unwrap().to_ascii_lowercase();
         assert!(request.starts_with("get /openai/v1/models "));
         assert!(request.contains("authorization: bearer groq-test-key\r\n"));
@@ -485,6 +645,7 @@ mod tests {
             fetch_at("groq-test-key", "http://127.0.0.1:1", Some(&path), false)
                 .await
                 .unwrap()
+                .models
                 .len(),
             8
         );
@@ -492,9 +653,10 @@ mod tests {
         assert!(fetch_at("groq-test-key", &endpoint, Some(&path), true)
             .await
             .unwrap()
+            .models
             .is_empty());
         server.await.unwrap();
-        assert!(read_cache(&path).unwrap().is_empty());
+        assert!(read_cache(&path).await.unwrap().models.is_empty());
     }
 
     #[tokio::test]
@@ -515,7 +677,11 @@ mod tests {
         }
         let directory = TestDirectory::new();
         let path = directory.0.join("models.json");
-        write_cache(&path, &fixture()).unwrap();
+        let cached = ModelsCache {
+            fetched_at: Utc::now(),
+            models: fixture(),
+        };
+        write_cache(&path, &cached).await.unwrap();
         assert!(fetch_at(" ", "http://127.0.0.1:1", Some(&path), false)
             .await
             .unwrap_err()
@@ -532,6 +698,7 @@ mod tests {
         assert!(fetch_at("groq-test-key", &endpoint, Some(&path), false)
             .await
             .unwrap()
+            .models
             .is_empty());
         server.await.unwrap();
         let (endpoint, server) = serve("200 OK", r#"{"data":[]}"#).await;
@@ -543,6 +710,7 @@ mod tests {
         )
         .await
         .unwrap()
+        .models
         .is_empty());
         server.await.unwrap();
     }

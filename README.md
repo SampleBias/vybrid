@@ -141,7 +141,7 @@ Create a Groq key in the [Groq Console](https://console.groq.com/keys). For Open
 
 Run **`/menu` → Groq → Select model** to browse recommended coding models, search by model ID/name, or browse by model author. The picker fetches the authenticated Groq catalog from `https://api.groq.com/openai/v1/models`. Selecting a model saves `GROQ_MODEL` in both env files. It does not switch the active provider; use **Switch to Groq** when needed.
 
-Catalogs are cached for six hours under `~/.vybrid/cache/groq_*.json`, scoped to the Groq credential without storing the credential. **Advanced settings → Refresh model catalog** fetches a new catalog immediately. A corrupt or unwritable cache does not prevent a fresh API lookup.
+Vybrid reuses the Groq catalog in memory and on disk for up to six hours from the last successful fetch. Disk catalogs live under `~/.vybrid/cache/groq_*.json` and are scoped to the Groq credential without storing it. With Jev and Compound off, a turn can start on the configured model while a missing or expired catalog loads in the background. Catalog-verified fallback is available on subsequent turns once the catalog is ready. Jev and Compound wait for a catalog when enabled. **Advanced settings → Refresh model catalog** forces a fresh lookup. A corrupt or unwritable cache does not prevent a fresh API lookup.
 
 Recommended, search, and author views include active chat models with verified support for local function calling. The advanced catalog also displays speech, moderation, inactive, and unknown models, marks them as unsuitable or unverified for coding, and prevents selecting them. Groq's list endpoint does not advertise tool capability; compatibility is maintained explicitly in `src/client/groq_models.rs`. New model IDs need verification before they appear as coding choices.
 
@@ -305,7 +305,7 @@ Keep real keys out of version control: `.env` and `.env.*` are listed in the rep
 
 Vybrid can optionally start and talk to **`rust-analyzer`** over the Language Server Protocol (LSP). This is separate from the LLM provider: Groq, OpenRouter, or LM Studio still handles chat, while `rust-analyzer` provides editor-grade Rust intelligence when enabled.
 
-The LSP is **off by default**. If `VYBRID_RUST_LSP_ENABLED=true`, Vybrid tries to connect at startup. If `rust-analyzer` is missing or the command is wrong, Vybrid shows an error indicator but keeps the rest of the app working.
+The LSP is **off by default**. If `VYBRID_RUST_LSP_ENABLED=true`, Vybrid starts connecting in the background so the prompt can accept input before `rust-analyzer` is ready. The status line updates on the next prompt. If auto-connect fails, Vybrid shows an error indicator and the rest of the app remains usable. Disconnecting or restarting from the Rust LSP menu cancels any startup connection still in progress.
 
 #### Install rust-analyzer
 
