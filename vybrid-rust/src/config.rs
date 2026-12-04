@@ -138,9 +138,9 @@ impl Config {
         let global_env_file_path = vybrid_dir.join(".env");
         let env_file_path = project_env_file_path();
 
-        // Load global first, then project — project overrides for duplicate keys.
-        dotenvy::from_path(&global_env_file_path).ok();
+        // dotenvy preserves existing values: shell > project > global.
         dotenvy::from_path(&env_file_path).ok();
+        dotenvy::from_path(&global_env_file_path).ok();
 
         let llm_provider = std::env::var("VYBRID_LLM_PROVIDER")
             .ok()

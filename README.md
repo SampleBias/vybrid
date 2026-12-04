@@ -10,12 +10,12 @@ Edit code, run commands, and fix Rust diagnostics from your terminal.
 
 ## Install
 
-Requires Linux, Git, and [Rust/Cargo](https://rustup.rs/).
+Requires Linux, Git, [Rust/Cargo](https://rustup.rs/), a C compiler, pkg-config, and OpenSSL headers. On Debian/Ubuntu: `sudo apt install build-essential pkg-config libssl-dev`.
 
 ```bash
 git clone https://github.com/SampleBias/vybrid.git
 cd vybrid/vybrid-rust
-./install.sh
+cargo install --locked --path . --root "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 vybrid
 ```
@@ -52,6 +52,11 @@ For a task without interactive prompts: `vybrid run "Fix the failing build"`.
 
 ## Update
 
-Run `git pull --ff-only` and `./install.sh` from the cloned `vybrid/vybrid-rust` directory.
+From the cloned `vybrid/vybrid-rust` directory:
+
+```bash
+git pull --ff-only
+cargo install --locked --force --path . --root "$HOME/.local"
+```
 
 [Advanced settings](vybrid-rust/.env.example) · [MIT License](LICENSE)

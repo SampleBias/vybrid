@@ -405,6 +405,39 @@ fn user_text(request: &Value) -> String {
 }
 
 #[test]
+fn environment_settings_prefer_shell_then_project_then_global() {
+    for (project_model, shell_model, expected) in [
+        (Some("project-model"), None, "project-model"),
+        (None, None, "global-model"),
+        (Some("project-model"), Some("shell-model"), "shell-model"),
+    ] {
+        let sandbox = Sandbox::new();
+        let provider = Provider::start(vec![Reply::Text("Done.")], vec![]);
+        std::fs::create_dir_all(sandbox.home.join(".vybrid")).unwrap();
+        std::fs::write(
+            sandbox.home.join(".vybrid/.env"),
+            "LM_STUDIO_MODEL=global-model\n",
+        )
+        .unwrap();
+        if let Some(model) = project_model {
+            std::fs::write(
+                sandbox.home.join(".env"),
+                format!("LM_STUDIO_MODEL={model}\n"),
+            )
+            .unwrap();
+        }
+        let mut command = sandbox.command(Some(&provider));
+        command.env_remove("LM_STUDIO_MODEL");
+        if let Some(model) = shell_model {
+            command.env("LM_STUDIO_MODEL", model);
+        }
+        let output = run(command.args(["run", "Check configuration precedence."]));
+        assert!(output.status.success());
+        assert_eq!(provider.requests(Agent::Implementer)[0]["model"], expected);
+    }
+}
+
+#[test]
 fn usage_and_configuration_errors_exit_with_code_two() {
     let sandbox = Sandbox::new();
     let unknown_flag = run(sandbox.command(None).args(["run", "--bogus", "task"]));
