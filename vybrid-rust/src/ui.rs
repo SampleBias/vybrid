@@ -102,6 +102,8 @@ impl SpinnerGuard {
     pub async fn finish(&mut self) {
         if let Some(handle) = self.handle.take() {
             self.stop.store(true, Ordering::Relaxed);
+            // Interrupt the frame delay, then join before clearing the last frame.
+            handle.abort();
             let _ = handle.await;
             clear_activity_line();
         }
@@ -503,9 +505,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spinner_finish_returns_after_the_frame_task_stops() {
-        let mut spinner = super::SpinnerGuard::running("run_cargo");
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    async fn spinner_finish_interrupts_and_joins_a_waiting_frame_task() {
+        // Exercise the wait even when the tests run without a terminal.
+        let handle = tokio::spawn(std::future::pending::<()>());
+        let completion = handle.abort_handle();
+        let mut spinner = super::SpinnerGuard {
+            stop: Default::default(),
+            handle: Some(handle),
+        };
+        tokio::task::yield_now().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), spinner.finish())
+            .await
+            .expect("finish should not wait for another frame");
+        assert!(completion.is_finished());
         spinner.finish().await;
     }
 }
