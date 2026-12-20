@@ -3,7 +3,7 @@
 Agentic Coding Harness from the Trenches built in Rust.
 
 <p align="center">
-  <img src="assets/vybrid-tui.png" alt="Vybrid terminal interface with Rust LSP connected" width="920" />
+  <img src="assets/vybrid-tui.png" alt="Vybrid in Agent Mode with Rust LSP connected and a prompt to fix a failing test" width="920" />
 </p>
 
 Edit code, run commands, and fix Rust diagnostics from your terminal.
