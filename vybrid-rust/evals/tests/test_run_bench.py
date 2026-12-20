@@ -278,7 +278,12 @@ class FixtureContentTest(RunBenchCase):
         workdir = self.scratch / fixture_id
         if not workdir.exists():
             shutil.copytree(FIXTURES / fixture_id / "crate", workdir)
-        env = {**run_bench.tool_env(), "CARGO_TARGET_DIR": str(self.scratch / "target")}
+        env = {
+            **run_bench.tool_env(),
+            "CARGO_TARGET_DIR": str(self.scratch / "target"),
+            # Match diagnostic prefixes even when CI forces ANSI colors.
+            "CARGO_TERM_COLOR": "never",
+        }
         return subprocess.run(["cargo", *arguments], cwd=workdir, env=env, capture_output=True, text=True)
 
     @staticmethod
