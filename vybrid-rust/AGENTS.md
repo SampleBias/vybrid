@@ -443,7 +443,7 @@ data: [DONE]
 - `glob` (v0.3) - File pattern matching
 - `dirs` (v5) - Directory paths (home, etc.)
 - `chrono` (v0.4) - Date/time handling
-- `futures`, `tokio-stream`, `async-stream` - Async utilities
+- `futures`, `async-stream` - Async utilities
 
 ### CLI Dependencies
 - `dialoguer` (v0.11) - Interactive prompts
