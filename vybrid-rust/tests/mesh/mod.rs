@@ -297,6 +297,64 @@ fn gitinit_then_mesh_uses_the_new_uncommitted_repository() {
 }
 
 #[test]
+fn mesh_resolves_saved_analyzer_roots_in_the_current_checkout() {
+    for (saved_path, exists, expected_path) in [
+        ("previous checkout", true, "project"),
+        ("deleted checkout", false, "project"),
+        ("", true, "project"),
+        ("project/nested dir", true, "project/nested dir"),
+    ] {
+        let sandbox = Sandbox::with_crate(false);
+        let saved_root = sandbox.root.join(saved_path);
+        if exists {
+            fs::create_dir_all(&saved_root).unwrap();
+        }
+        let settings = sandbox.home.join(".vybrid");
+        fs::create_dir_all(&settings).unwrap();
+        fs::write(
+            settings.join(".env"),
+            format!("VYBRID_RUST_LSP_ROOT=\"{}\"\n", saved_root.display()),
+        )
+        .unwrap();
+        let provider = Provider::scripted(|agent, request| {
+            if agent == Agent::Implementer
+                && user_text(request).contains("MESH DELEGATION")
+                && count_calls(request) == 0
+            {
+                return Some(Reply::Tool("rust_lsp_query", json!({"operation":"status"})));
+            }
+            simple_response(agent, request)
+        });
+        let mut primary = Primary::start(&sandbox, &provider);
+        primary.enter("!cd ..");
+        primary.enter("/gitinit");
+        primary.enter("!cd nested dir");
+        primary.enter("/mesh Document the new project.");
+        primary.wait(|p| {
+            p.report().is_some_and(|r| r["busy"] == false) || p.log().contains("Error: Mesh:")
+        });
+        assert!(!primary.log().contains("Error: Mesh:"), "{}", primary.log());
+        let report = primary.report().unwrap();
+        assert_eq!(report["phase"], "READY_FOR_HUMAN_TESTING", "{report:#}");
+        primary.finish();
+        let root = sandbox.root.join(expected_path).canonicalize().unwrap();
+        let expected_status = format!("root: {}", root.display());
+        assert!(provider.requests(Agent::Implementer).iter().any(|request| {
+            request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| {
+                    message["role"] == "tool"
+                        && message["content"].as_str().is_some_and(|content| {
+                            content.lines().any(|line| line == expected_status)
+                        })
+                })
+        }));
+    }
+}
+
+#[test]
 fn second_goal_reuses_all_windows_and_runs_its_own_fresh_verifier() {
     let sandbox = Sandbox::with_crate(true);
     let provider = Provider::scripted(|agent, request| {

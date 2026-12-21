@@ -83,10 +83,21 @@ impl Session {
         let board = Board::new(selection, roots.cwd.clone());
         let status = primary.status().await;
         let existing_root = status.root.and_then(|root| root.canonicalize().ok());
-        let lsp_root = if config.rust_lsp_root.is_some() {
-            menu::resolve_rust_lsp_root(config)?
-                .canonicalize()
-                .context("invalid configured Rust Analyzer root")?
+        let lsp_root = if let Some(configured) = &config.rust_lsp_root {
+            match menu::resolve_rust_lsp_root(config)
+                .ok()
+                .and_then(|root| root.canonicalize().ok())
+            {
+                Some(root) if root.starts_with(&roots.git) && roots.cwd.starts_with(&root) => root,
+                _ => {
+                    ui::print_info(&format!(
+                        "Saved Rust Analyzer root {} is unavailable for this checkout. Using Cargo workspace {}.",
+                        clean(&configured.display().to_string(), 280),
+                        clean(&roots.cargo.display().to_string(), 280),
+                    ));
+                    roots.cargo.clone()
+                }
+            }
         } else if let Some(root) = existing_root.as_ref().filter(|root| {
             matches!(
                 status.state,

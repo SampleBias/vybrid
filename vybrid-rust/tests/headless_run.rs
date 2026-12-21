@@ -307,6 +307,7 @@ impl Sandbox {
             // Keeps the repository's own `.env` out of the run.
             .env("VYBRID_ROOT", &self.home)
             .env("VYBRID_RUST_LSP_ENABLED", "false")
+            .env_remove("VYBRID_RUST_LSP_ROOT")
             .env("VYBRID_GROQ_JEV_ROUTING", "false")
             // Fixtures each own the target directory of their small test crate.
             .env_remove("CARGO_TARGET_DIR")
