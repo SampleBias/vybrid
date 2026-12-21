@@ -1234,6 +1234,32 @@ fn a_failed_repair_turn_reports_no_earlier_evaluation() {
 }
 
 #[test]
+fn gitinit_initializes_current_directory_without_an_ai_provider() {
+    let sandbox = Sandbox::new();
+    let project = sandbox.project.join("new project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("notes.txt"), "Keep this file.\n").unwrap();
+
+    let output = run_with_input(
+        sandbox.command(None).env("LC_ALL", "C"),
+        "/help\n!cd new project\n/gitinit\n/gitinit\nexit\n",
+    );
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("/gitinit"));
+    assert!(stdout.contains("Initialized empty Git repository"));
+    assert!(stdout.contains("Reinitialized existing Git repository"));
+    assert!(project.join(".git/HEAD").is_file());
+    assert!(!sandbox.project.join(".git").exists());
+    assert!(!project.join(".git/index").exists());
+    assert_eq!(
+        std::fs::read_to_string(project.join("notes.txt")).unwrap(),
+        "Keep this file.\n"
+    );
+}
+
+#[test]
 fn the_interactive_session_gates_edits_and_runs_the_ut_command() {
     let sandbox = Sandbox::with_crate(true);
     let provider = Provider::start(

@@ -35,8 +35,8 @@ cargo build --release  # Optimized release build (LTO enabled, stripped)
 
 ### Installation (Run from any directory)
 ```bash
-./install.sh  # Installs vybrid to ~/.local/bin and updates PATH
-source ~/.bashrc  # Apply changes to current session
+./install  # Also available as ./install.sh; installs Vybrid to ~/.local/bin
+source ~/.bashrc  # Apply PATH changes to the current Bash session
 ```
 
 After installation, you can run `vybrid` from any directory.
@@ -154,17 +154,21 @@ To run `vybrid` from any directory (not just the project directory):
 
 ```bash
 cd /path/to/vybrid-rust
-./install.sh
+./install
 source ~/.bashrc
 ```
 
 This will:
 1. Build the release binary
 2. Install it to `~/.local/bin/vybrid`
-3. Add `~/.local/bin` to your PATH
+3. Add `~/.local/bin` to your shell startup configuration if needed
 4. Create `~/.vybrid/` for runtime data (messages, progress, API key mirror)
 
 Keys are **`~/.vybrid/.env`** plus **`vybrid-rust/.env`** (same content). Launches from any cwd use `~/.vybrid/.env` if the project path is unavailable; optional **`VYBRID_ROOT`** still applies to the project `.env` path.
+
+### Initialize a new project
+
+Launch `vybrid` from your new project directory and enter `/gitinit` to run `git init` there. You can then use the ordinary agent or start a mesh with `/mesh` once the project has a Cargo workspace.
 
 ### Setting Up API Keys
 

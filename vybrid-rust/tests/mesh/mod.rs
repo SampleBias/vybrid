@@ -279,6 +279,24 @@ fn simple_response(agent: Agent, request: &Value) -> Option<Reply> {
 }
 
 #[test]
+fn gitinit_then_mesh_uses_the_new_uncommitted_repository() {
+    let sandbox = Sandbox::with_crate(false);
+    let provider = Provider::scripted(simple_response);
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("!cd ..");
+    primary.enter("/gitinit");
+    primary.enter("/mesh Document the new project.");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    assert_eq!(report["phase"], "READY_FOR_HUMAN_TESTING", "{report:#}");
+    primary.finish();
+    assert!(sandbox.project.join(".git/HEAD").is_file());
+    assert!(!sandbox.project.join(".git/index").exists());
+    assert!(sandbox.project.join("notes.md").is_file());
+    assert_eq!(sandbox.lib(), BASELINE_LIB);
+}
+
+#[test]
 fn second_goal_reuses_all_windows_and_runs_its_own_fresh_verifier() {
     let sandbox = Sandbox::with_crate(true);
     let provider = Provider::scripted(|agent, request| {

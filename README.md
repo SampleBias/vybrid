@@ -15,10 +15,12 @@ Requires Linux, Git, [Rust/Cargo](https://rustup.rs/), a C compiler, pkg-config,
 ```bash
 git clone https://github.com/SampleBias/vybrid.git
 cd vybrid/vybrid-rust
-cargo install --locked --path . --root "$HOME/.local"
-export PATH="$HOME/.local/bin:$PATH"
+./install
+# If the installer added PATH to your shell startup config, open a new terminal.
 vybrid
 ```
+
+`./install.sh` runs the same installer. Both install the release binary to `~/.local/bin` so `vybrid` works from any directory.
 
 ## Setup
 
@@ -41,6 +43,7 @@ vybrid
 
 | Command | Action |
 | --- | --- |
+| `/gitinit` | Initialize Git in the current directory |
 | `/menu` | Configure providers, models, and Rust LSP |
 | `/add <path>` | Add a file to the conversation |
 | `/ut <task>` | Run a task with checks and independent review |
@@ -56,7 +59,7 @@ For a task without interactive prompts: `vybrid run "Fix the failing build"`.
 
 ### Work with a mesh
 
-Start Vybrid inside a trusted Git checkout with a Cargo workspace. Use a Linux desktop with Rust Analyzer and a terminal that opens separate windows. Vybrid uses Foot on Wayland when installed at `/usr/bin/foot`, otherwise it tries `xdg-terminal-exec`. A custom launcher can be set with `VYBRID_MESH_TERMINAL`. Supply an absolute executable path that launches the given argument vector in a new window, preserving its working directory and environment.
+Vybrid 1.1.3 introduces mesh sessions. Start Vybrid inside a trusted Git checkout with a Cargo workspace. For a new project, enter `/gitinit` first. Use a Linux desktop with Rust Analyzer and a terminal that opens separate windows. Vybrid uses Foot on Wayland when installed at `/usr/bin/foot`, otherwise it tries `xdg-terminal-exec`. A custom launcher can be set with `VYBRID_MESH_TERMINAL`. Supply an absolute executable path that launches the given argument vector in a new window, preserving its working directory and environment.
 
 ```text
 /mesh Add a --json option and cover it with tests.
@@ -77,7 +80,7 @@ From the cloned `vybrid/vybrid-rust` directory:
 
 ```bash
 git pull --ff-only
-cargo install --locked --force --path . --root "$HOME/.local"
+./install
 ```
 
 [Advanced settings](vybrid-rust/.env.example) · [MIT License](LICENSE)

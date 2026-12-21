@@ -293,6 +293,22 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
                 show_help();
                 continue;
             }
+            "/gitinit" => {
+                match std::env::current_dir() {
+                    Ok(cwd) => match lifecycle::git(&cwd, &["init"], None).await {
+                        Ok(output) => {
+                            ui::print_success(output.trim());
+                            sync_session_after_directory_change(
+                                &mut memory_store,
+                                &mut tool_runtime,
+                            );
+                        }
+                        Err(e) => ui::print_error(&format!("{e:#}")),
+                    },
+                    Err(e) => ui::print_error(&format!("Could not find current directory: {e}")),
+                }
+                continue;
+            }
             "/menu" => {
                 if let Err(e) = menu::handle_menu(&mut config, &mut client, &rust_lsp).await {
                     ui::print_error(&format!("{}", e));
@@ -1924,6 +1940,10 @@ fn show_help() {
     println!("{}", style("Vybrid Commands:").cyan().bold());
     println!("{}", style("─".repeat(40)).dim());
     println!("  {}  - Exit Vybrid", style("exit, quit").yellow());
+    println!(
+        "  {} - Initialize a Git repository in the current directory",
+        style("/gitinit").yellow()
+    );
     println!(
         "  {} - Start five Vybrid workers under Primary with UT and Rust Analyzer",
         style("/mesh [task]").yellow()
