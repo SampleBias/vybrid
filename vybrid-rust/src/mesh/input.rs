@@ -1,7 +1,7 @@
 //! Read the interactive Primary prompt and display state changes on one thread.
 //! Polling the terminal separately from a buffered line editor can strand the
 //! rest of a pasted line until another key arrives. Here crossterm owns both.
-use super::{control::View, session::announcement};
+use super::{chat::Notices, control::View, session::announcement};
 use crossterm::{
     cursor::MoveToColumn,
     event::{
@@ -135,6 +135,7 @@ impl Draft {
 pub(super) fn read_line(
     mut changes: watch::Receiver<View>,
     mut previous: View,
+    notices: Notices,
 ) -> io::Result<Option<String>> {
     terminal::enable_raw_mode()?;
     let _restore = RawPrompt;
@@ -152,9 +153,13 @@ pub(super) fn read_line(
         } else {
             None
         };
+        let reply = notices.take();
         if redraw || notice.is_some() {
             draft.draw(notice.as_deref())?;
             redraw = false;
+        }
+        if let Some(reply) = reply {
+            draft.draw(Some(&reply))?;
         }
         if !event::poll(Duration::from_millis(100))? {
             continue;

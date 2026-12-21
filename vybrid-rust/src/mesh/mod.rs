@@ -1,5 +1,6 @@
 //! Local mesh. Primary owns the checkout, LSP and model client. Each terminal
 //! owns its conversation and runs the same non-interactive turn as the CLI.
+mod chat;
 mod control;
 mod dashboard;
 mod files;
@@ -116,6 +117,7 @@ impl Selection {
 #[derive(Clone)]
 enum Actor {
     Primary(Arc<Task>),
+    Chat,
     Worker(worker::Remote),
 }
 
@@ -137,6 +139,7 @@ pub(crate) fn tools(default: &'static [Tool]) -> &'static [Tool] {
     ACTOR
         .try_with(|actor| match actor {
             Actor::Primary(_) => workspace::primary_tools(),
+            Actor::Chat => &[],
             Actor::Worker(remote) if remote.verifier => verifier::tools(),
             Actor::Worker(remote) => workspace::tools(remote.writer),
         })
@@ -150,6 +153,9 @@ pub(crate) async fn execute_tool_outcome(
 ) -> Result<ToolOutcome> {
     match ACTOR.try_with(Clone::clone) {
         Ok(Actor::Worker(remote)) => remote.tool(name, args, runtime).await,
+        Ok(Actor::Chat) => {
+            anyhow::bail!("Primary chat is advisory. Use mesh commands to control workers.")
+        }
         Ok(Actor::Primary(task)) => {
             let started = std::time::Instant::now();
             let result = task.tool(None, name, args, runtime).await;
@@ -179,6 +185,11 @@ pub(crate) async fn execute_tool_outcome(
 pub(crate) async fn supervise_response(
     response: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
+    if matches!(ACTOR.try_with(Clone::clone), Ok(Actor::Chat)) {
+        return tokio::time::timeout(std::time::Duration::from_secs(120), response)
+            .await
+            .context("Primary chat timed out")?;
+    }
     let Ok(Actor::Primary(task)) = ACTOR.try_with(Clone::clone) else {
         return response.await;
     };
@@ -199,15 +210,35 @@ pub(crate) async fn stream(
         Ok(Actor::Worker(remote)) => remote.stream(prepared).await,
         Ok(Actor::Primary(task)) => {
             use futures::StreamExt;
-            let permit = task.ctrl.permit().await?;
+            let (budget, permit) = task.request_slot().await?;
             let mut stream = client.stream_prepared(prepared).await?;
             Ok(Box::pin(async_stream::stream! {
                 let _permit = permit;
+                let _budget = budget;
                 while let Some(chunk) = stream.next().await { yield chunk; }
             }))
         }
+        Ok(Actor::Chat) => client.stream_prepared(prepared).await,
         Err(_) => client.stream_prepared(prepared).await,
     }
+}
+
+fn redact(config: &Config, text: &str) -> String {
+    let mut result = text.to_owned();
+    for key in [
+        &config.groq_api_key,
+        &config.openrouter_api_key,
+        &config.lm_studio_api_key,
+        &config.serpapi_key,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !key.is_empty() && key != "lm-studio" {
+            result = result.replace(key, "[redacted]");
+        }
+    }
+    result
 }
 
 fn clean(text: &str, max: usize) -> String {

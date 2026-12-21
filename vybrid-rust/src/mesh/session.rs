@@ -1,3 +1,4 @@
+use super::chat::Chat;
 use super::control::{Recovery, Status, View};
 use super::dashboard::{self, Dashboard};
 use super::launch::Roots;
@@ -19,6 +20,7 @@ struct Session {
     lsp_command: String,
     own_lsp: bool,
     initial: Option<View>,
+    chat: Chat,
 }
 
 fn slot(input: &str) -> Result<usize> {
@@ -65,9 +67,18 @@ pub(super) fn announcement(before: &View, now: &View) -> Option<String> {
         .collect();
     if !failures.is_empty() {
         return Some(format!(
-            "{}\n{}/5 online • /dashboard or /mesh retry [id]",
+            "{}\n{}/5 online • /dash or /mesh retry [id]",
             failures.join("\n"),
             now.online()
+        ));
+    }
+    if now.busy
+        && before.phase != now.phase
+        && now.phase == "Waiting for guidance, retry or reassignment"
+    {
+        return Some(format!(
+            "{}\nAsk Primary for help, or use /mesh retry [id] after resolving the blockers.",
+            dashboard::summary(now)
         ));
     }
     if now.lsp != before.lsp && now.lsp.starts_with("Error") {
@@ -140,6 +151,7 @@ impl Session {
             lsp_command,
             own_lsp: !connected,
             initial,
+            chat: Chat::new(),
         })
     }
 
@@ -172,6 +184,7 @@ impl Session {
         settings: &lifecycle::Settings,
     ) -> Result<()> {
         ensure!(self.job.is_none(), "a mesh task is already active");
+        self.chat.cancel();
         let task = Task::new(
             self.pool.clone(),
             config,
@@ -181,7 +194,9 @@ impl Session {
         )?;
         let join = tokio::spawn(crate::stdio::QUIET.scope((), task.clone().run(settings.clone())));
         self.job = Some((task, join));
-        println!("Primary • task started • /dashboard for progress and controls");
+        println!(
+            "Primary • task started • /dash for progress and controls, or ask Primary a question"
+        );
         Ok(())
     }
 
@@ -244,10 +259,14 @@ impl Session {
             }
             "guide" => {
                 let (id, text) = split(args);
-                let id = slot(id)?;
-                ensure!(!text.is_empty(), "use /mesh guide <worker> <message>");
+                let id = if id == "all" { 0 } else { slot(id)? };
+                ensure!(!text.is_empty(), "use /mesh guide <worker|all> <message>");
                 self.active()?.ctrl.guide(id, text);
-                Ok(format!("Guidance queued for {id:02}. Retry if blocked."))
+                Ok(if id == 0 {
+                    "Guidance queued for all workers. Retry blocked assignments if needed.".into()
+                } else {
+                    format!("Guidance queued for {id:02}. Retry if blocked.")
+                })
             }
             "allow" => {
                 let task = self.active()?;
@@ -343,6 +362,7 @@ impl Session {
 
     async fn prompt(&mut self) -> Result<Option<String>> {
         let mut changes = self.pool.board.events();
+        let notices = self.chat.notices.clone();
         // A launcher can fail before the first blocking readline starts.
         let mut previous = self
             .initial
@@ -350,7 +370,7 @@ impl Session {
             .unwrap_or_else(|| changes.borrow().clone());
         if ui::interactive_terminal() {
             return Ok(tokio::task::block_in_place(|| {
-                super::input::read_line(changes, previous)
+                super::input::read_line(changes, previous, notices)
             })?);
         }
         let mut prompt = ui::ChatPrompt::new()?;
@@ -358,6 +378,9 @@ impl Session {
             loop {
                 let view = changes.borrow_and_update().clone();
                 if let Some(message) = announcement(&previous, &view) {
+                    println!("\n{message}");
+                }
+                if let Some(message) = notices.take() {
                     println!("\n{message}");
                 }
                 previous = view;
@@ -370,6 +393,20 @@ impl Session {
         notify.abort();
         let _ = notify.await;
         Ok(line?)
+    }
+
+    fn ask(&mut self, config: &Config, client: Option<&GroqClient>, question: &str) {
+        let task = self.active().ok().cloned();
+        if task.is_some() {
+            println!("{}", dashboard::summary(&self.pool.board.view()));
+        }
+        match self
+            .chat
+            .ask(self.pool.board.clone(), task, config, client, question)
+        {
+            Ok(()) => println!("Primary is preparing a reply. You can keep using mesh controls."),
+            Err(error) => ui::print_error(&error.to_string()),
+        }
     }
 
     async fn interact(
@@ -385,9 +422,7 @@ impl Session {
             "VYBRID • Primary • launching five workers in {}",
             clean(&self.pool.roots.cwd.display().to_string(), 280)
         );
-        println!(
-            "UT on • Rust Analyzer automatic • /dashboard for controls • /mesh stop to return"
-        );
+        println!("UT on • Rust Analyzer automatic • /dash for controls • /mesh stop to return");
         if !goal.is_empty() {
             self.start(config, client, goal, settings)?;
         }
@@ -404,9 +439,9 @@ impl Session {
                 "exit" | "quit" => return Ok(true),
                 "/pwd" | "pwd" => ui::display_cwd(),
                 "/help" => println!(
-                    "Primary • /mesh [goal] • /dashboard • /menu • /mesh pause|resume|cancel|stop|lsp\n\
-                     /mesh guide <id> <message> • /mesh retry [id] • /mesh reassign <from> <to> • /mesh allow <path>\n\
-                     Plain text gives a new goal while idle or guidance during a task."
+                    "Primary • /mesh [goal] • /dash • /chat <message> • /menu • /mesh pause|resume|cancel|stop|lsp\n\
+                     /mesh guide <id|all> <message> • /mesh retry [id] • /mesh reassign <from> <to> • /mesh allow <path>\n\
+                     Plain text starts a task while idle and chats with Primary during a task. Use /mesh guide to steer workers."
                 ),
                 "/menu" => {
                     if let Err(e) = menu::handle_menu(config, client, primary).await {
@@ -414,11 +449,12 @@ impl Session {
                     }
                     println!("Provider changes apply at the next task.");
                 }
-                "/dashboard" => match self.dashboard().await {
+                "/dash" | "/dashboard" => match self.dashboard().await {
                     Ok(true) => return Ok(false),
                     Ok(false) => println!("{}", dashboard::summary(&self.pool.board.view())),
                     Err(e) => ui::print_error(&e.to_string()),
                 },
+                "/chat" => self.ask(config, client.as_ref(), args),
                 "/mesh" if args.is_empty() => println!("{}", dashboard::summary(&view)),
                 "/mesh" if args == "stop" => {
                     if !view.busy || confirm("Stop the active task and close all five workers?") {
@@ -439,10 +475,9 @@ impl Session {
                 }
                 _ if view.busy => {
                     if command == "/mesh" {
-                        println!("Task already active. Send guidance as plain text or use /mesh cancel.");
-                    } else if let Ok(task) = self.active() {
-                        task.ctrl.guide(0, input);
-                        println!("Primary received guidance for upcoming requests.");
+                        println!("Task already active. Ask Primary a question, use /mesh guide all <message> to steer, or /mesh cancel.");
+                    } else {
+                        self.ask(config, client.as_ref(), input);
                     }
                 }
                 _ => {
@@ -480,6 +515,7 @@ pub(crate) async fn run(
     let result = session
         .interact(config, client, primary, conversation, settings, goal)
         .await;
+    session.chat.cancel();
     let collected = session.collect(conversation, true).await;
     session.pool.close().await;
     let _ = monitor.await;

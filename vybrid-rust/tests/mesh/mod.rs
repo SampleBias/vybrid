@@ -281,7 +281,19 @@ fn simple_response(agent: Agent, request: &Value) -> Option<Reply> {
 #[test]
 fn gitinit_then_mesh_uses_the_new_uncommitted_repository() {
     let sandbox = Sandbox::with_crate(false);
-    let provider = Provider::scripted(simple_response);
+    let provider = Provider::scripted(|agent, request| {
+        if user_text(request).contains("MESH ASSIGNMENT 1") {
+            return Some(match count_calls(request) {
+                0 => Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+                1 => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/lib.rs","original_snippet":"Returns","new_snippet":"Computes"}),
+                ),
+                _ => Reply::Text("READY Updated the initial source."),
+            });
+        }
+        simple_response(agent, request)
+    });
     let mut primary = Primary::start(&sandbox, &provider);
     primary.enter("!cd ..");
     primary.enter("/gitinit");
@@ -293,7 +305,99 @@ fn gitinit_then_mesh_uses_the_new_uncommitted_repository() {
     assert!(sandbox.project.join(".git/HEAD").is_file());
     assert!(!sandbox.project.join(".git/index").exists());
     assert!(sandbox.project.join("notes.md").is_file());
-    assert_eq!(sandbox.lib(), BASELINE_LIB);
+    assert!(sandbox.lib().contains("Computes the larger"));
+}
+
+#[test]
+fn primary_chats_during_a_blocked_task_and_keeps_controls_responsive() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let sandbox = Sandbox::with_crate(false);
+    for args in [["init", "-q"], ["add", "src/lib.rs"]] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&sandbox.project)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let original = sandbox.lib();
+    let index = fs::read(sandbox.project.join(".git/index")).unwrap();
+    let release_chat = Arc::new(AtomicBool::new(false));
+    let release = release_chat.clone();
+    let provider = Provider::scripted(move |agent, request| {
+        let text = user_text(request);
+        if text.contains("MESH CHAT") {
+            if text.contains("Can I retry now?") {
+                assert!(request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|message| message["role"] == "assistant"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("staged source"))));
+                return Some(Reply::Text("Resume after approving the staged source."));
+            }
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !release.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Some(Reply::Text(
+                "Worker one needs permission for the staged source. Use /mesh allow src/lib.rs.",
+            ));
+        }
+        if text.contains("MESH ASSIGNMENT 1") {
+            return Some(match count_calls(request) {
+                0 => Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+                1 => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/lib.rs","original_snippet":"Returns","new_snippet":"Computes"}),
+                ),
+                _ => Reply::Text("READY Ignored failed write."),
+            });
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Document the staged crate.");
+    primary.wait(|p| {
+        p.report()
+            .is_some_and(|r| r["workers"][0]["status"] == "Blocked")
+    });
+    primary.enter("Why is worker one blocked?");
+    primary.wait(|p| p.log().contains("Primary is preparing a reply"));
+    primary.enter("/mesh pause");
+    primary.enter("/dash");
+    primary.wait(|p| p.log().contains("Pause requested") && p.log().contains("Primary • Paused"));
+    assert!(!primary
+        .log()
+        .contains("Primary> Worker one needs permission"));
+    release_chat.store(true, Ordering::Relaxed);
+    primary.wait(|p| p.log().contains("Primary> Worker one needs permission"));
+    primary.enter("Can I retry now?");
+    primary.wait(|p| p.log().contains("Primary> Resume after approving"));
+    primary.enter("/mesh cancel");
+    primary.wait(|p| p.report().is_some_and(|r| r["phase"] == "Cancelled"));
+    primary.finish();
+    assert_eq!(sandbox.lib(), original);
+    assert_eq!(fs::read(sandbox.project.join(".git/index")).unwrap(), index);
+    let report = primary.report().unwrap();
+    assert!(report["workers"][0]["handoff"]
+        .as_str()
+        .unwrap()
+        .contains("/mesh allow src/lib.rs"));
+    let calls = provider.requests(Agent::Implementer);
+    let chat: Vec<_> = calls
+        .iter()
+        .filter(|request| user_text(request).contains("MESH CHAT"))
+        .collect();
+    assert_eq!(chat.len(), 2);
+    assert!(chat.iter().all(|request| tool_names(request).is_empty()));
+    assert!(user_text(chat[0]).contains("Existing edits need approval"));
+    assert!(calls
+        .iter()
+        .filter(|request| !user_text(request).contains("MESH CHAT"))
+        .all(|request| !user_text(request).contains("Why is worker one blocked?")));
 }
 
 #[test]
@@ -709,7 +813,13 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     .unwrap();
 
     let sandbox = Sandbox::with_crate(true);
-    let provider = Provider::scripted(simple_response);
+    let provider = Provider::scripted(|agent, request| {
+        if user_text(request).contains("MESH CHAT") {
+            std::thread::sleep(Duration::from_millis(500));
+            return Some(Reply::Text("All five workers are ready."));
+        }
+        simple_response(agent, request)
+    });
     let binary = sandbox.command(Some(&provider));
     // Claim only the new PTY, never the terminal running cargo test.
     let mut command = Command::new("setsid");
@@ -778,13 +888,24 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     master.write_all(b"/mesh\r").unwrap();
     expect(b"5/5 online");
     expect(b"You>");
+    master.write_all(b"/chat Are the workers ready?\r").unwrap();
+    expect(b"Primary is preparing a reply");
+    expect(b"You>");
+    master.write_all(b"/da").unwrap();
+    expect(b"Primary> All five workers are ready.");
+    expect(b"/da");
+    master.write_all(b"sh\r").unwrap();
+    expect(b"\x1b[?1049h");
+    master.write_all(b"q").unwrap();
+    expect(b"\x1b[?1049l");
+    expect(b"You>");
     // Resize and press a key together, then re-enter before the prompt redraw.
     for (rows, cols, key) in [(10, 34, b'q'), (36, 112, b'\x1b')]
         .into_iter()
         .cycle()
         .take(8)
     {
-        master.write_all(b"/dashboard\r").unwrap();
+        master.write_all(b"/dash\r").unwrap();
         expect(b"\x1b[?1049h");
         tcsetwinsize(
             &master,

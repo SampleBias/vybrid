@@ -223,6 +223,7 @@ impl Task {
             v.workers[slot - 1].ledger.merge(&ledger);
             v.ledger.merge(&ledger);
         });
+        self.save_progress();
     }
 
     async fn serve_job(
@@ -259,6 +260,18 @@ impl Task {
             match event {
                 Event::Done { summary, blocked } => {
                     ensure!(!summary.trim().is_empty(), "empty worker handoff");
+                    if !access.protected_edits.is_empty() {
+                        let commands = access
+                            .protected_edits
+                            .iter()
+                            .map(|path| format!("/mesh allow {path}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Ok(Handoff {
+                            summary: self.safe(&format!("Existing edits need approval: {commands}, then /mesh retry {slot}. {summary}"), 2048),
+                            blocked: true,
+                        });
+                    }
                     if access.lsp_blocked && !blocked {
                         return Ok(Handoff {
                             summary: "Rust Analyzer query failed. Inspect the error, reconnect with /mesh lsp if needed and retry.".into(),
@@ -353,18 +366,17 @@ impl Task {
             None => self.ctrl.board.update(|v| v.review = detail.to_owned()),
         };
         activity(Status::Waiting, "Queued for shared model");
-        let _budget = self.budget.acquire().await?;
+        let (_budget, _permit) = if access.is_some() {
+            let (budget, permit) = self.request_slot().await?;
+            (budget, Some(permit))
+        } else {
+            (self.budget.clone().acquire_owned().await?, None)
+        };
         let until = *self.cooldown.lock().await;
         if until > tokio::time::Instant::now() {
             activity(Status::Waiting, "Provider backoff");
             tokio::time::sleep_until(until).await;
         }
-        // The verifier holds a permit for the lifetime of its child process.
-        let _permit = if access.is_some() {
-            Some(self.ctrl.permit().await?)
-        } else {
-            None
-        };
         let guidance = access
             .map(|a| self.ctrl.guidance(a.slot))
             .unwrap_or_default();
@@ -382,6 +394,7 @@ impl Task {
         });
         let client = self.client.with_task_id(task_id);
         activity(Status::Working, "Requesting pinned model");
+        self.save_progress();
         let limit = Duration::from_secs(180);
         let request = timeout(limit, client.chat_stream(&messages, tools))
             .await
@@ -413,9 +426,25 @@ impl Task {
             },
             "Receiving response",
         );
+        self.save_progress();
+        let started = std::time::Instant::now();
+        let mut last_update = started;
         loop {
             match timeout(limit, stream.next()).await {
-                Ok(Some(Ok(chunk))) => link.send(id, Event::Chunk(chunk)).await?,
+                Ok(Some(Ok(chunk))) => {
+                    if last_update.elapsed() >= Duration::from_secs(5) {
+                        if let Some(access) = access {
+                            let seconds = started.elapsed().as_secs();
+                            self.ctrl.board.worker(access.slot, |w| {
+                                w.activity = format!("Receiving response • {seconds}s");
+                                w.updated = std::time::Instant::now();
+                            });
+                            self.save_progress();
+                        }
+                        last_update = std::time::Instant::now();
+                    }
+                    link.send(id, Event::Chunk(chunk)).await?;
+                }
                 Ok(None) => {
                     link.send(id, Event::End).await?;
                     return Ok(true);

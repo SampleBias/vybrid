@@ -162,7 +162,7 @@ pub(crate) struct Task {
     pub(super) client: GroqClient,
     pub(super) config: Config,
     pub(super) output: PathBuf,
-    pub(super) budget: Semaphore,
+    pub(super) budget: Arc<Semaphore>,
     pub(super) cooldown: Mutex<Instant>,
     pub(super) pin: Selection,
     recovery: Mutex<mpsc::Receiver<Recovery>>,
@@ -173,6 +173,25 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    // A paused worker must release its model slot so Primary can still chat.
+    pub(super) async fn request_slot(
+        &self,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, super::control::Permit)> {
+        let mut updates = self.ctrl.board.events();
+        loop {
+            while updates.borrow_and_update().paused {
+                tokio::select! {
+                    _ = self.ctrl.cancel.cancelled() => self.ctrl.check()?,
+                    _ = updates.changed() => {},
+                }
+            }
+            let budget = self.budget.clone().acquire_owned().await?;
+            if let Some(permit) = self.ctrl.try_permit()? {
+                return Ok((budget, permit));
+            }
+        }
+    }
+
     pub(super) fn new(
         pool: Arc<Pool>,
         config: &Config,
@@ -215,7 +234,7 @@ impl Task {
             output,
             pin,
             work: Workspace::default(),
-            budget: Semaphore::new(capacity),
+            budget: Arc::new(Semaphore::new(capacity)),
             cooldown: Mutex::new(Instant::now()),
             recovery: Mutex::new(rx),
             previous: Mutex::new(Vec::new()),
@@ -234,21 +253,7 @@ impl Task {
     }
 
     pub(super) fn redact(&self, text: &str) -> String {
-        let mut result = text.to_owned();
-        for key in [
-            &self.config.groq_api_key,
-            &self.config.openrouter_api_key,
-            &self.config.lm_studio_api_key,
-            &self.config.serpapi_key,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !key.is_empty() && key != "lm-studio" {
-                result = result.replace(key, "[redacted]");
-            }
-        }
-        result
+        super::redact(&self.config, text)
     }
 
     pub(super) fn safe(&self, text: &str, max: usize) -> String {
@@ -336,7 +341,7 @@ impl Task {
 Supply five distinct assignments with IDs 1 through 5. Use only exact relative file paths for writable files.
 Give each file to one worker, or declare a dependency for sequential handoff and re-read.
 Use [] for read-only investigation, review or test assignments. Dependencies are IDs, no cycles.
-Keep work parallel where independent. No overlapping test runs. All five must contribute."#.to_owned()
+Keep work parallel where independent. Minimize dependency chains. Assign manageable incremental changes that fit the model's completion budget. No overlapping test runs. All five must contribute."#.to_owned()
         } else {
             format!(
                 r#"Select only the owners responsible for repairing the reported failures. Original assignments: {}.

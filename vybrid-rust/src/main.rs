@@ -239,8 +239,12 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         }
 
-        if input.eq_ignore_ascii_case("/dashboard") {
-            println!("Start a mesh with /mesh or /mesh <task>, then open /dashboard.");
+        if input.eq_ignore_ascii_case("/dash") || input.eq_ignore_ascii_case("/dashboard") {
+            println!("Start a mesh with /mesh or /mesh <task>, then open /dash.");
+            continue;
+        }
+        if input.split_whitespace().next() == Some("/chat") {
+            println!("Start a mesh with /mesh to chat with Primary using /chat.");
             continue;
         }
         if let Some(goal) = input
@@ -1510,8 +1514,13 @@ async fn process_ai_response(
                 .any(|tc| !tc.function.name.trim().is_empty()),
         ) {
             if attempt < MAX_STREAM_ATTEMPTS {
+                let incremental = if finish_reason.as_deref() == Some("length") {
+                    " If a large code or tool payload was cut off, split it into small complete edits. For a new large file, create a small scaffold first, then read and extend it with incremental edits."
+                } else {
+                    ""
+                };
                 conversation.add_user_message(&format!(
-                    "[Vybrid] The prior generation was incomplete because {problem}. Continue the original task now. Do not repeat earlier analysis: make the next necessary tool call immediately, or give a concise final answer if the task is actually complete."
+                    "[Vybrid] The prior generation was incomplete because {problem}. Continue the original task now. Do not repeat earlier analysis: make the next necessary tool call immediately, or give a concise final answer if the task is actually complete.{incremental}"
                 ));
                 println!(
                     "{}",
@@ -1950,7 +1959,11 @@ fn show_help() {
     );
     println!(
         "  {} - Monitor and control the active mesh",
-        style("/dashboard").yellow()
+        style("/dash").yellow()
+    );
+    println!(
+        "  {} - Ask Primary a question during a mesh",
+        style("/chat <message>").yellow()
     );
     println!(
         "  {} - Cancel the task or close the mesh",

@@ -255,23 +255,26 @@ impl Controls {
     pub async fn permit(&self) -> Result<Permit> {
         let mut updates = self.board.events();
         loop {
-            self.check()?;
-            let mut admitted = false;
-            self.board.0.send_if_modified(|v| {
-                if !v.paused && !self.cancel.is_cancelled() {
-                    v.active_operations += 1;
-                    admitted = true;
-                }
-                admitted
-            });
-            if admitted {
-                return Ok(Permit(self.board.clone()));
+            if let Some(permit) = self.try_permit()? {
+                return Ok(permit);
             }
             tokio::select! {
                 _ = self.cancel.cancelled() => self.check()?,
                 _ = updates.changed() => {}
             }
         }
+    }
+
+    pub fn try_permit(&self) -> Result<Option<Permit>> {
+        self.check()?;
+        let admitted = self.board.0.send_if_modified(|v| {
+            if v.paused || self.cancel.is_cancelled() {
+                return false;
+            }
+            v.active_operations += 1;
+            true
+        });
+        Ok(admitted.then(|| Permit(self.board.clone())))
     }
 }
 

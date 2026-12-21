@@ -75,6 +75,7 @@ pub(super) struct Access {
     pub assignment: Assignment,
     pub lost: CancellationToken,
     pub lsp_blocked: bool,
+    pub(super) protected_edits: BTreeSet<String>,
     reads: HashMap<String, Version>,
 }
 
@@ -86,6 +87,7 @@ impl Access {
             lost,
             reads: HashMap::new(),
             lsp_blocked: false,
+            protected_edits: BTreeSet::new(),
         }
     }
 
@@ -105,7 +107,7 @@ struct Tracking {
     expected: Option<Snapshot>,
     dirty: BTreeSet<String>,
     allowed: BTreeSet<String>,
-    branch: String,
+    branch: (String, bool),
     index: String,
 }
 
@@ -113,22 +115,26 @@ async fn index_state(root: &Path) -> Result<String> {
     lifecycle::git(root, &["ls-files", "--stage", "-z"], None).await
 }
 
-async fn branch(root: &Path) -> Result<String> {
+async fn branch(root: &Path) -> Result<(String, bool)> {
     let head = lifecycle::git(root, &["rev-parse", "--abbrev-ref", "HEAD"], None).await;
     match head {
-        Ok(name) => Ok(format!(
-            "{} {}",
-            name.trim(),
-            lifecycle::git(root, &["rev-parse", "HEAD"], None)
-                .await?
-                .trim()
+        Ok(name) => Ok((
+            format!(
+                "{} {}",
+                name.trim(),
+                lifecycle::git(root, &["rev-parse", "HEAD"], None)
+                    .await?
+                    .trim()
+            ),
+            false,
         )),
-        Err(_) => Ok(
+        Err(_) => Ok((
             lifecycle::git(root, &["symbolic-ref", "--short", "HEAD"], None)
                 .await?
                 .trim()
                 .to_owned(),
-        ),
+            true,
+        )),
     }
 }
 
@@ -138,6 +144,7 @@ pub(super) struct Workspace(Mutex<Tracking>);
 impl Workspace {
     pub async fn begin(&self, roots: &Roots, baseline: &Snapshot) -> Result<()> {
         let mut state = self.0.lock().await;
+        let branch = branch(&roots.git).await?;
         let status = lifecycle::git(
             &roots.git,
             &[
@@ -153,13 +160,16 @@ impl Workspace {
         .await?;
         state.dirty = status
             .split_terminator('\0')
+            // An unborn repository's untracked files are its initial project
+            // contents. Snapshots still catch any external changes to them.
+            .filter(|line| !(branch.1 && line.starts_with("?? ")))
             .filter_map(|line| {
                 let path = roots.git.join(line.get(3..)?);
                 Some(path.strip_prefix(&roots.cargo).ok()?.to_str()?.to_string())
             })
             .collect();
         state.expected = Some(baseline.clone());
-        state.branch = branch(&roots.git).await?;
+        state.branch = branch;
         state.index = index_state(&roots.git).await?;
         Ok(())
     }
@@ -174,7 +184,7 @@ impl Workspace {
             .collect();
         format!(
             "Branch {}. Existing edits requiring explicit user permission: {dirty:?}",
-            clean(&state.branch, 150)
+            clean(&state.branch.0, 150)
         )
     }
 
@@ -588,10 +598,10 @@ impl Task {
             ),
         };
         let mut state = self.work.0.lock().await;
-        ensure!(
-            !state.dirty.contains(path) || state.allowed.contains(path),
-            "existing user edits in {path}. Ask Primary for /mesh allow {path}, then retry"
-        );
+        if state.dirty.contains(path) && !state.allowed.contains(path) {
+            worker.protected_edits.insert(path.into());
+            bail!("existing user edits in {path}. Ask Primary for /mesh allow {path}, then retry");
+        }
         ensure_visible(&roots.cargo, path).await?;
         let flags = lifecycle::git(
             &roots.cargo,
@@ -648,6 +658,7 @@ impl Task {
             "a concurrent edit changed the contents of {path}"
         );
         state.expected = Some(after);
+        worker.protected_edits.remove(path);
         if path.ends_with(".rs") && self.pool.lsp.is_connected().await {
             if let Err(error) = self.pool.lsp.sync_document(&absolute, &intended).await {
                 self.ctrl
