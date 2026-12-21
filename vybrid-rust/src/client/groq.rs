@@ -73,7 +73,7 @@ fn stream_api_error_user_message(body: &Value) -> String {
 }
 
 /// Per-request generation settings (model behavior, not transport).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RequestTuning {
     pub max_completion_tokens: u32,
     pub temperature: f32,
@@ -276,7 +276,7 @@ pub struct FunctionDef {
 }
 
 /// Streaming response chunk
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StreamChunk {
     pub id: Option<String>,
     /// Normal chunks include `choices`; API error payloads omit it (handled before deserializing here).
@@ -298,13 +298,13 @@ impl StreamChunk {
 }
 
 /// Groq-specific envelope on the final stream chunk.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct XGroq {
     pub usage: Option<Usage>,
 }
 
 /// Usage statistics
-#[derive(Debug, Deserialize, Clone, Copy, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
 pub struct Usage {
     pub prompt_tokens: Option<u32>,
     pub completion_tokens: Option<u32>,
@@ -330,13 +330,13 @@ impl Usage {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Copy, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default)]
 pub struct PromptTokensDetails {
     pub cached_tokens: Option<u32>,
 }
 
 /// Stream choice
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StreamChoice {
     pub index: usize,
     pub delta: Delta,
@@ -344,7 +344,7 @@ pub struct StreamChoice {
 }
 
 /// Delta content in stream
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Serialize, Deserialize, Default)]
 pub struct Delta {
     pub role: Option<String>,
     pub content: Option<String>,
@@ -353,7 +353,7 @@ pub struct Delta {
 }
 
 /// Tool call delta in stream
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ToolCallDelta {
     pub index: usize,
     pub id: Option<String>,
@@ -363,7 +363,7 @@ pub struct ToolCallDelta {
 }
 
 /// Function delta in stream
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct FunctionDelta {
     pub name: Option<String>,
     pub arguments: Option<String>,
@@ -424,6 +424,11 @@ impl GroqClient {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Compare a proposed selection while keeping endpoint credentials private.
+    pub fn matches_selection(&self, model: &str, endpoint: &str, tuning: &RequestTuning) -> bool {
+        self.model == model && self.base_url == endpoint && &self.tuning == tuning
     }
 
     pub fn with_task_id(&self, task_id: &str) -> Self {

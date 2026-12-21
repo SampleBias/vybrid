@@ -32,6 +32,8 @@ struct Evaluation {
 }
 
 struct Lifecycle<'a> {
+    #[cfg(unix)]
+    mesh: Option<&'a std::sync::Arc<crate::mesh::Task>>,
     root: &'a Path,
     requirements: &'a str,
     /// Working tree before the implementer started; `None` outside a git work tree.
@@ -48,6 +50,10 @@ fn stage(message: impl std::fmt::Display) {
 impl Lifecycle<'_> {
     /// Acceptance needs every gate, so `VYBRID_GATES` does not apply here.
     async fn run_gates(&self, ctx: &TurnContext<'_>) -> Vec<GateResult> {
+        #[cfg(unix)]
+        if let Some(mesh) = self.mesh {
+            return mesh.gates(&ctx.tool_runtime.output_store).await;
+        }
         let mut spinner = ui::SpinnerGuard::status("gates");
         let gates =
             lifecycle::run_gates(self.root, &Gate::ALL, &ctx.tool_runtime.output_store).await;
@@ -78,6 +84,14 @@ impl Lifecycle<'_> {
                 break;
             }
             let before = lifecycle::snapshot(self.root).await;
+            #[cfg(unix)]
+            if let (Some(mesh), Ok(tree)) = (self.mesh, &before) {
+                if let Err(error) = mesh.check_candidate(tree, pass > 1).await {
+                    blockers.push(error.to_string());
+                    gates = Vec::new();
+                    break;
+                }
+            }
             // Compared before the gates run: they may create files such as
             // `Cargo.lock`, which would make an untouched project look changed.
             if pass == 1 && before.as_ref().ok() == self.baseline {
@@ -121,6 +135,12 @@ impl Lifecycle<'_> {
             }
         }
 
+        #[cfg(unix)]
+        if let (Some(mesh), Some(tree)) = (self.mesh, &candidate) {
+            if let Err(error) = mesh.check_candidate(tree, true).await {
+                blockers.push(error.to_string());
+            }
+        }
         let gates_pass = gates.iter().all(|gate| gate.status == GateStatus::Pass);
         let mut review = None;
         if let (true, true, Some(baseline), Some(tree)) =
@@ -146,6 +166,12 @@ impl Lifecycle<'_> {
                 )),
             }
             review = Some(record);
+            #[cfg(unix)]
+            if let Some(mesh) = self.mesh {
+                if let Err(error) = mesh.check_candidate(tree, false).await {
+                    blockers.push(error.to_string());
+                }
+            }
         }
 
         let assessment = lifecycle::assess(
@@ -205,7 +231,7 @@ impl Lifecycle<'_> {
             &diff,
         );
         let mut spinner = ui::SpinnerGuard::status("verifier");
-        let record = lifecycle::run_verifier(VerifierJob {
+        let job = VerifierJob {
             program: &program,
             root: self.root,
             prompt: &prompt,
@@ -215,8 +241,12 @@ impl Lifecycle<'_> {
             evidence_dir: self.evidence_dir,
             label: &format!("verifier-{cycle}"),
             timeout: self.settings.verifier_timeout,
-        })
-        .await;
+        };
+        #[cfg(unix)]
+        if let Some(mesh) = self.mesh {
+            return mesh.review(job).await;
+        }
+        let record = lifecycle::run_verifier(job).await;
         spinner.finish().await;
         record
     }
@@ -231,12 +261,38 @@ pub(crate) async fn run(
     options: TurnOptions,
     settings: &Settings,
 ) -> LifecycleRun {
+    run_inner(
+        ctx,
+        client,
+        task,
+        options,
+        settings,
+        #[cfg(unix)]
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn run_inner(
+    ctx: &mut TurnContext<'_>,
+    client: &GroqClient,
+    task: &str,
+    options: TurnOptions,
+    settings: &Settings,
+    #[cfg(unix)] mesh: Option<&std::sync::Arc<crate::mesh::Task>>,
+) -> LifecycleRun {
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    #[cfg(unix)]
+    let root = mesh.map(|mesh| mesh.root().to_owned()).unwrap_or(root);
     let evidence_dir = ctx
         .config
         .vybrid_dir
         .join("evidence")
         .join(uuid::Uuid::new_v4().to_string());
+    #[cfg(unix)]
+    let evidence_dir = mesh
+        .map(|mesh| mesh.evidence_dir().to_owned())
+        .unwrap_or(evidence_dir);
     let (baseline, identity_blocker) = match lifecycle::snapshot(&root).await {
         Ok(snapshot) => (Some(snapshot), None),
         Err(error) => (
@@ -252,6 +308,8 @@ pub(crate) async fn run(
         &lifecycle::frame_note(task, baseline_id.as_deref()),
     );
     let verification = Lifecycle {
+        #[cfg(unix)]
+        mesh,
         root: &root,
         requirements: task,
         baseline: baseline.as_ref(),
@@ -267,6 +325,12 @@ pub(crate) async fn run(
     let mut prompt = lifecycle::implement_prompt(task);
     stage("implementing");
     let (model, state, evaluation) = loop {
+        #[cfg(unix)]
+        let turn = match mesh {
+            Some(mesh) => mesh.cycle(&prompt, repairs, baseline.as_ref()).await,
+            None => run_turn(ctx, client, &prompt, options).await,
+        };
+        #[cfg(not(unix))]
         let turn = run_turn(ctx, client, &prompt, options).await;
         ledger.merge(&turn.ledger);
         println!();

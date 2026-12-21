@@ -12,9 +12,10 @@ mod response;
 pub use prompt::ChatPrompt;
 pub use response::ResponseDisplay;
 
-fn interactive_terminal() -> bool {
+pub(crate) fn interactive_terminal() -> bool {
     use std::io::{self, IsTerminal};
-    io::stdin().is_terminal()
+    !crate::stdio::quiet()
+        && io::stdin().is_terminal()
         && io::stdout().is_terminal()
         && !matches!(
             std::env::var("TERM")

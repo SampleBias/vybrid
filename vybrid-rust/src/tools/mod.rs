@@ -23,7 +23,7 @@ pub fn detach_child_stdin() {
 
 /// Standard input for a process started by a tool.
 pub(crate) fn child_stdin() -> Stdio {
-    if CHILD_STDIN_DETACHED.load(Ordering::Relaxed) {
+    if CHILD_STDIN_DETACHED.load(Ordering::Relaxed) || crate::stdio::quiet() {
         Stdio::null()
     } else {
         Stdio::inherit()

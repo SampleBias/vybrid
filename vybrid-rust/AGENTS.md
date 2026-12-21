@@ -388,7 +388,9 @@ data: [DONE]
 
 ## Headless Runs and the Task Lifecycle
 
-- `src/cli.rs` parses arguments, `src/headless.rs` implements `vybrid run`, `src/ut.rs` orchestrates the lifecycle, and `src/lifecycle.rs` holds the decision logic, gates, git snapshots and the verifier process. `headless.rs` and `ut.rs` are binary-only because they call `run_turn` in `main.rs`; the other modules are also exported from `lib.rs`.
+- `src/cli.rs` parses arguments, `src/headless.rs` implements `vybrid run`, `src/ut.rs` orchestrates the lifecycle, and `src/lifecycle.rs` holds the decision logic, gates, git snapshots and the verifier process. The headless, UT and mesh orchestrators are binary-only because they call `run_turn` in `main.rs`.
+- `src/mesh/` runs one Primary and five persistent worker processes. The authenticated link binds each worker to its slot, generation and task. Primary owns credentials, the shared analyzer, model requests and writes. Maintain the same tool restrictions in advertised schemas and dispatch. A file may pass to another worker only through an ordered handoff and a fresh read.
+- Mesh uses one UT baseline for the whole task, including repairs. Only the implementation phase is delegated. Keep the full gates and fresh, restricted verifier on the integrated candidate. The model is pinned across all phases. The Unix tests in `tests/mesh/` use the real executable with a local provider and a terminal adapter. Check window behavior separately on a graphical desktop.
 - `run_turn` in `main.rs` is the one implementation of an agent turn. The REPL, `vybrid run` and the lifecycle all call it. Do not add a second loop.
 - The interface of `vybrid run` (options, exit codes, report fields) is `evals/headless-run-contract.md`. Change the contract, `tests/headless_run.rs` and the benchmark runner together.
 - A role (`src/role.rs`) fixes the tool set for a whole process, which keeps the cached request prefix stable. `execute_tool_outcome` also rejects calls outside the role, because a model can name a tool it was not offered. A new tool is unavailable to the verifier until it is added to `ToolProfile::Verify`; add it only if it cannot write files.

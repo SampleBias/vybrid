@@ -12,6 +12,8 @@ mod lifecycle;
 mod lsp;
 mod memory;
 mod menu;
+#[cfg(unix)]
+mod mesh;
 mod metrics;
 mod process_tree;
 mod project_context;
@@ -41,16 +43,44 @@ use crate::config::{Config, LlmProvider};
 use crate::conversation::{Conversation, ToolResultWindow};
 use crate::lsp::RustLspManager;
 use crate::memory::{AutoDreamOutcome, MemoryStore};
+#[cfg(unix)]
+use crate::mesh::execute_tool_outcome;
 use crate::project_docs::ProjectDocs;
 use crate::role::AgentRole;
 use crate::skills::SkillRegistry;
 use crate::tools::definitions::get_all_tools;
-use crate::tools::executor::{
-    execute_tool_outcome, is_read_only_tool, tool_edits_files, ToolOutcome, ToolRuntime,
-};
+#[cfg(not(unix))]
+use crate::tools::executor::execute_tool_outcome;
+use crate::tools::executor::{is_read_only_tool, tool_edits_files, ToolOutcome, ToolRuntime};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--mesh-cargo")
+    {
+        return match mesh::supervise_cargo().await {
+            Ok(exit) => exit,
+            Err(error) => {
+                eprintln!("Mesh Cargo: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(unix)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--mesh-worker")
+    {
+        return match mesh::entry().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Vybrid mesh worker: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(message) => {
@@ -71,6 +101,19 @@ async fn main() -> ExitCode {
         cli::Command::Interactive => None,
     };
 
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("VYBRID_MESH_VERIFIER") {
+        if let Some(args) = run_args.filter(|args| args.role == AgentRole::Verifier) {
+            return match mesh::verify(path.into(), args).await {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("Mesh review: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        return ExitCode::from(headless::EXIT_USAGE);
+    }
     let config = match Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -193,6 +236,35 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         let input = input.trim();
 
         if input.is_empty() {
+            continue;
+        }
+
+        if input.eq_ignore_ascii_case("/dashboard") {
+            println!("Start a mesh with /mesh or /mesh <task>, then open /dashboard.");
+            continue;
+        }
+        if let Some(goal) = input
+            .strip_prefix("/mesh")
+            .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        {
+            #[cfg(unix)]
+            match mesh::run(
+                &mut config,
+                &mut client,
+                &rust_lsp,
+                &mut conversation,
+                &lifecycle_settings,
+                goal.trim(),
+            )
+            .await
+            {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => ui::print_error(&format!("Mesh: {error:#}")),
+            }
+            #[cfg(not(unix))]
+            println!("Mesh requires a Linux desktop.");
+            tool_runtime.file_read_cache = Default::default();
             continue;
         }
 
@@ -473,7 +545,8 @@ async fn run_turn(
     let task_metrics = metrics::TaskMetrics::new();
     ctx.tool_runtime.task_id = Some(task_metrics.id.clone());
     let mut task_client = client.with_task_id(&task_metrics.id);
-    let groq_catalog = if matches!(config.llm_provider, LlmProvider::Groq) {
+    let pinned = pinned_turn(ctx.tool_runtime);
+    let groq_catalog = if !pinned && matches!(config.llm_provider, LlmProvider::Groq) {
         let api_key = config.groq_api_key.as_deref().unwrap_or("");
         let cached = groq_models::models_for_turn(api_key);
         if cached.is_none() && (config.jev_enabled() || config.compound_enabled) {
@@ -487,7 +560,7 @@ async fn run_turn(
     } else {
         None
     };
-    if config.jev_enabled() {
+    if !pinned && config.jev_enabled() {
         task_client = route_cloud_turn(
             config,
             ctx.conversation,
@@ -502,7 +575,7 @@ async fn run_turn(
         &config.groq_model,
         task_client.model(),
     );
-    let has_alternative = fallback != task_client.model();
+    let has_alternative = !pinned && fallback != task_client.model();
     if matches!(config.llm_provider, LlmProvider::Groq) && !has_alternative {
         task_client = task_client.with_rate_limit_wait();
     }
@@ -521,8 +594,8 @@ async fn run_turn(
                 .all(|id| models.iter().any(|m| m.active && &m.id == *id))
             }),
     )
-    .with_tools(ctx.tool_runtime.role.tools());
-    let result = process_ai_response(
+    .with_tools(turn_tools(ctx.tool_runtime));
+    let response = process_ai_response(
         &task_client,
         ctx.conversation,
         ctx.tool_runtime,
@@ -530,14 +603,32 @@ async fn run_turn(
         spinner_label,
         &mut route_state,
         &mut turn_state,
-    )
-    .await;
+    );
+    #[cfg(unix)]
+    let result = mesh::supervise_response(response).await;
+    #[cfg(not(unix))]
+    let result = response.await;
     TurnReport {
         ledger: task_metrics.finish(result.is_ok()),
         model: task_client.model().to_owned(),
         edited: turn_state.edited,
         result,
     }
+}
+
+fn pinned_turn(runtime: &ToolRuntime) -> bool {
+    #[cfg(unix)]
+    if mesh::active() {
+        return true;
+    }
+    runtime.role == AgentRole::Verifier && std::env::var_os("VYBRID_MESH_VERIFIER").is_some()
+}
+
+fn turn_tools(runtime: &ToolRuntime) -> &'static [Tool] {
+    let tools = runtime.role.tools();
+    #[cfg(unix)]
+    let tools = mesh::tools(tools);
+    tools
 }
 
 /// One Jev decision for this user turn. The returned client is used for the whole tool loop.
@@ -1007,6 +1098,13 @@ async fn process_ai_response(
     // final tool-free wrap-up so progress so far is summarized instead of lost.
     let mut final_answer_only = false;
     if depth >= turn.max_rounds {
+        #[cfg(unix)]
+        if mesh::is_subagent() {
+            anyhow::bail!(
+                "Reached {} tool rounds. Ask Primary for guidance and retry to continue from the current files.",
+                turn.max_rounds
+            );
+        }
         println!(
             "{}",
             style(format!(
@@ -1096,7 +1194,7 @@ async fn process_ai_response(
                 match turn
                     .compactor
                     .compact(
-                        Some(&request_client),
+                        (!pinned_turn(tool_runtime)).then_some(&request_client),
                         conversation,
                         compaction::DEFAULT_FOCUS,
                     )
@@ -1137,6 +1235,9 @@ async fn process_ai_response(
         let request_bytes = prepared.body.len();
         context_retry.check_size(request_bytes)?;
         let mut spinner = Some(ui::SpinnerGuard::thinking());
+        #[cfg(unix)]
+        let stream = mesh::stream(&request_client, prepared).await;
+        #[cfg(not(unix))]
         let stream = request_client.stream_prepared(prepared).await;
         let stream = match stream {
             Ok(s) => s,
@@ -1823,6 +1924,18 @@ fn show_help() {
     println!("{}", style("Vybrid Commands:").cyan().bold());
     println!("{}", style("─".repeat(40)).dim());
     println!("  {}  - Exit Vybrid", style("exit, quit").yellow());
+    println!(
+        "  {} - Start five Vybrid workers under Primary with UT and Rust Analyzer",
+        style("/mesh [task]").yellow()
+    );
+    println!(
+        "  {} - Monitor and control the active mesh",
+        style("/dashboard").yellow()
+    );
+    println!(
+        "  {} - Cancel the task or close the mesh",
+        style("/mesh cancel|stop").yellow()
+    );
     println!(
         "  {}       - Enter persistent shell mode",
         style("!").yellow()

@@ -301,11 +301,25 @@ pub(crate) async fn run_cargo_report(
     );
     let dur = default_timeout(subcommand);
 
-    let mut cmd = Command::new("cargo");
+    #[cfg(unix)]
+    let guarded = crate::process_tree::CANCELLATION.try_with(|_| ()).is_ok();
+    #[cfg(not(unix))]
+    let guarded = false;
+    let mut cmd = if guarded {
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg("--mesh-cargo")
+            .env("TOKIO_WORKER_THREADS", "1")
+            .stdin(std::process::Stdio::piped());
+        crate::process_tree::strip_credentials(&mut cmd);
+        cmd
+    } else {
+        let mut cmd = Command::new("cargo");
+        cmd.stdin(super::child_stdin());
+        cmd
+    };
     cmd.args(&argv);
     cmd.env("CARGO_TERM_COLOR", "never");
     cmd.env("TERM", "dumb");
-    cmd.stdin(super::child_stdin());
     cmd.kill_on_drop(true);
 
     if let Some(dir) = working_directory {
@@ -319,14 +333,14 @@ pub(crate) async fn run_cargo_report(
         cmd.current_dir(&normalized);
     }
 
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("run_cargo: failed to spawn cargo: {}", e))?;
+    // Child::wait closes stdin. Keep our end alive until this call returns.
+    let _guard_pipe = child.stdin.take();
     let run = async {
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| anyhow!("run_cargo: failed to spawn cargo: {}", e))?;
-
         let stdout = child
             .stdout
             .take()
@@ -350,17 +364,18 @@ pub(crate) async fn run_cargo_report(
         Ok::<_, anyhow::Error>((out, err, status))
     };
 
-    let result = timeout(dur, run).await;
-
+    let result = tokio::select! {
+        task = timeout(dur, run) => task.map_err(|_|anyhow!("run_cargo: timed out after {:?} (subcommand: {})",dur,subcommand)).and_then(|r|r),
+        _ = crate::process_tree::cancelled() => Err(anyhow!("cargo {subcommand} cancelled")),
+    };
     let (output, error_output, status) = match result {
-        Ok(Ok(triple)) => triple,
-        Ok(Err(e)) => return Err(e),
-        Err(_elapsed) => {
-            return Err(anyhow!(
-                "run_cargo: timed out after {:?} (subcommand: {})",
-                dur,
-                subcommand
-            ));
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(pid) = child.id() {
+                crate::process_tree::kill(pid).await;
+            }
+            let _ = child.kill().await;
+            return Err(error);
         }
     };
 

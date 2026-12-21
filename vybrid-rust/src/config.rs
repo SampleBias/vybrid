@@ -124,8 +124,11 @@ pub struct Config {
 impl Config {
     pub fn load() -> Result<Self> {
         let home = dirs::home_dir().context("Could not find home directory")?;
-        let vybrid_dir = home.join(".vybrid");
+        Self::load_in(home.join(".vybrid"), true)
+    }
 
+    /// Mesh workers get a private output directory and a provider selection from Primary.
+    pub fn load_in(vybrid_dir: PathBuf, load_credentials: bool) -> Result<Self> {
         // Create all required directories
         std::fs::create_dir_all(&vybrid_dir).context("Failed to create ~/.vybrid directory")?;
 
@@ -139,17 +142,26 @@ impl Config {
         let env_file_path = project_env_file_path();
 
         // dotenvy preserves existing values: shell > project > global.
-        dotenvy::from_path(&env_file_path).ok();
-        dotenvy::from_path(&global_env_file_path).ok();
+        if load_credentials {
+            dotenvy::from_path(&env_file_path).ok();
+            dotenvy::from_path(&global_env_file_path).ok();
+        }
 
         let llm_provider = std::env::var("VYBRID_LLM_PROVIDER")
             .ok()
             .and_then(|s| LlmProvider::parse(&s))
             .unwrap_or(LlmProvider::Groq);
 
-        let groq_api_key = std::env::var("GROQ_API_KEY").ok();
+        let credential = |name: &str| {
+            if load_credentials {
+                std::env::var(name).ok()
+            } else {
+                None
+            }
+        };
+        let groq_api_key = credential("GROQ_API_KEY");
 
-        let serpapi_key = std::env::var("SERPAPI_KEY").ok();
+        let serpapi_key = credential("SERPAPI_KEY");
 
         let groq_model = env_string_or("GROQ_MODEL", DEFAULT_GROQ_MODEL);
         let groq_jev_routing = std::env::var("VYBRID_GROQ_JEV_ROUTING")
@@ -188,8 +200,7 @@ impl Config {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| normalize_openai_base_url(DEFAULT_LM_STUDIO_BASE_URL));
 
-        let lm_studio_api_key = std::env::var("LM_STUDIO_API_KEY")
-            .ok()
+        let lm_studio_api_key = credential("LM_STUDIO_API_KEY")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -198,7 +209,7 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let openrouter_api_key = std::env::var("OPENROUTER_API_KEY").ok();
+        let openrouter_api_key = credential("OPENROUTER_API_KEY");
         let openrouter_model = std::env::var("OPENROUTER_MODEL")
             .ok()
             .map(|s| s.trim().to_string())

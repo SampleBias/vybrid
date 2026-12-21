@@ -12,6 +12,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use vybrid::lifecycle::VERIFIER_SYSTEM_PROMPT;
 
+#[cfg(target_os = "linux")]
+mod mesh;
+
 const USAGE_PER_REQUEST: u64 = 120;
 
 const BASELINE_LIB: &str = "\
@@ -117,12 +120,19 @@ struct Provider {
 
 impl Provider {
     fn start(implementer: Vec<Reply>, verifier: Vec<Reply>) -> Self {
+        let mut implementer = VecDeque::from(implementer);
+        let mut verifier = VecDeque::from(verifier);
+        Self::scripted(move |agent, _| match agent {
+            Agent::Implementer => implementer.pop_front(),
+            Agent::Verifier => verifier.pop_front(),
+        })
+    }
+
+    fn scripted(mut respond: impl FnMut(Agent, &Value) -> Option<Reply> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
-        let mut implementer = VecDeque::from(implementer);
-        let mut verifier = VecDeque::from(verifier);
         std::thread::spawn(move || {
             for (number, stream) in listener.incoming().enumerate() {
                 let Ok(mut stream) = stream else { continue };
@@ -137,10 +147,7 @@ impl Provider {
                 } else {
                     Agent::Implementer
                 };
-                let reply = match agent {
-                    Agent::Implementer => implementer.pop_front(),
-                    Agent::Verifier => verifier.pop_front(),
-                };
+                let reply = respond(agent, &request);
                 seen.lock().unwrap().push((agent, request));
                 let (status, content_type, body) = match reply {
                     Some(Reply::Stall(time)) => {
@@ -301,6 +308,8 @@ impl Sandbox {
             .env("VYBRID_ROOT", &self.home)
             .env("VYBRID_RUST_LSP_ENABLED", "false")
             .env("VYBRID_GROQ_JEV_ROUTING", "false")
+            // Fixtures each own the target directory of their small test crate.
+            .env_remove("CARGO_TARGET_DIR")
             .env_remove("GROQ_API_KEY")
             .env_remove("VYBRID_GATES")
             .env_remove("VYBRID_VERIFIER_MODEL")

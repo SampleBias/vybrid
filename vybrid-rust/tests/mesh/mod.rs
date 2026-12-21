@@ -1,0 +1,739 @@
+//! Exercise the real worker executable with an argv-preserving test terminal.
+//! Actual window count and keyboard behavior are checked separately on Wayland.
+use super::*;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Child;
+use std::time::{Duration, Instant};
+
+struct Primary<'a> {
+    sandbox: &'a Sandbox,
+    process: Child,
+}
+
+impl Drop for Primary<'_> {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl<'a> Primary<'a> {
+    fn adapter(sandbox: &Sandbox) -> PathBuf {
+        let adapter = sandbox.root.join("terminal adapter");
+        fs::write(
+            &adapter,
+            r#"#!/bin/sh
+if [ -n "$GROQ_API_KEY$OPENROUTER_API_KEY$LM_STUDIO_API_KEY$SERPAPI_KEY" ]; then exit 48; fi
+if [ "$5" = 3 ] && [ -e "$HOME/hold-third" ]; then exit 19; fi
+printf '%s\t%s\t%s\n' "$5" "$$" "$PWD" >> "$HOME/windows"
+exec "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
+        adapter
+    }
+
+    fn start(sandbox: &'a Sandbox, provider: &Provider) -> Self {
+        let adapter = Self::adapter(sandbox);
+        let cwd = sandbox.project.join("nested dir");
+        fs::create_dir_all(&cwd).unwrap();
+        let log = fs::File::create(sandbox.root.join("primary.log")).unwrap();
+        let process = sandbox
+            .command(Some(provider))
+            .current_dir(cwd)
+            .env("VYBRID_MESH_TERMINAL", adapter)
+            .env("VYBRID_MESH_CONCURRENCY", "3")
+            .env("VYBRID_RUST_LSP_COMMAND", "missing-mesh-test-analyzer")
+            .env("VYBRID_VERIFIER_MODEL", "must-not-switch")
+            .env("LM_STUDIO_API_KEY", "secret-mesh-test")
+            .env("OPENROUTER_API_KEY", "secret-mesh-test")
+            .env("GROQ_API_KEY", "secret-mesh-test")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .stdin(Stdio::piped())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        Self { sandbox, process }
+    }
+
+    fn enter(&mut self, line: &str) {
+        writeln!(self.process.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.sandbox.root.join("primary.log")).unwrap()
+    }
+
+    fn report(&self) -> Option<Value> {
+        self.report_for("")
+    }
+
+    fn report_for(&self, goal: &str) -> Option<Value> {
+        let path = self.sandbox.home.join(".vybrid/evidence");
+        fs::read_dir(path)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|e| {
+                serde_json::from_slice::<Value>(&fs::read(e.path().join("mesh.json")).ok()?).ok()
+            })
+            .find(|r| r["goal"].as_str().is_some_and(|s| s.contains(goal)))
+    }
+
+    fn wait(&mut self, condition: impl Fn(&Self) -> bool) {
+        let started = Instant::now();
+        while !condition(self) {
+            if self.process.try_wait().unwrap().is_some()
+                || started.elapsed() > Duration::from_secs(50)
+            {
+                panic!(
+                    "mesh did not reach expected state\n{}\n{:?}",
+                    self.log(),
+                    self.report()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn finish(&mut self) {
+        self.enter("/mesh stop");
+        self.enter("exit");
+        self.wait(|p| p.log().contains("Mesh stopped"));
+        assert!(self.process.wait().unwrap().success());
+        assert!(!self.log().contains("secret-mesh-test"));
+    }
+}
+
+fn plan() -> Reply {
+    let assignments:Vec<_>=(1..=5).map(|id|json!({
+        "id":id,"title":format!("Role {id}"),"instructions":format!("Deliver item {id}"),
+        "files":match id {1=>vec!["src/lib.rs"],2=>vec!["notes.md"],_=>vec![]},
+        "depends_on":if id==5 {vec![1]} else {vec![]},"evidence":"show results","done_when":"reported"
+    })).collect();
+    Reply::Text(json!({"assignments":assignments}).to_string().leak())
+}
+
+fn count_calls(request: &Value) -> usize {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .count()
+}
+
+fn response(agent: Agent, request: &Value) -> Option<Reply> {
+    let text = user_text(request);
+    let count = count_calls(request);
+    Some(if agent == Agent::Verifier {
+        if count == 0 {
+            Reply::Tool("read_file", json!({"file_path":"src/lib.rs"}))
+        } else {
+            Reply::Text("VERDICT: PASS\nSUMMARY: The implementation meets the requirements.")
+        }
+    } else if text.contains("MESH DELEGATION") {
+        if count == 0 {
+            Reply::Tool("list_project_files", json!({}))
+        } else if text.contains("Original assignments:") {
+            Reply::Text(
+                r#"{"repairs":[{"id":1,"instructions":"Change the wrong upper bound to 100"}]}"#,
+            )
+        } else {
+            plan()
+        }
+    } else if text.contains("MESH INTEGRATION") {
+        Reply::Text("INTEGRATED The five handoffs cover the goal. Test manually with cargo test.")
+    } else if text.contains("MESH ASSIGNMENT 1") {
+        match count {
+            0 => Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+            1 if text.contains("Change the wrong upper bound") => Reply::Tool(
+                "edit_file",
+                json!({"path":"src/lib.rs","original_snippet":"value.clamp(0, 10)","new_snippet":"value.clamp(0, 100)"}),
+            ),
+            1 => Reply::Tool(
+                "edit_file",
+                json!({"path":"src/lib.rs","original_snippet":BASELINE_LIB,"new_snippet":BUGGY_LIB}),
+            ),
+            _ => Reply::Text("READY source-handoff with unit tests"),
+        }
+    } else if text.contains("MESH ASSIGNMENT 2") && count == 0 {
+        Reply::Tool(
+            "create_file",
+            json!({"path":"notes.md","content":"Updated documentation.\n"}),
+        )
+    } else if text.contains("MESH ASSIGNMENT 3") && count == 0 {
+        Reply::Tool("execute_bash_command", json!({"command":"touch bypass"}))
+    } else {
+        Reply::Text("READY evidence and risks reported")
+    })
+}
+
+#[test]
+fn mesh_runs_five_isolated_turns_and_repairs_one_owner_before_a_fresh_review() {
+    let sandbox = Sandbox::with_crate(true);
+    let user_file = sandbox.project.join("user.txt");
+    fs::write(&user_file, "preserve me").unwrap();
+    let index = fs::read(sandbox.project.join(".git/index")).unwrap();
+    let provider = Provider::scripted(response);
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Add clamp_percent with tests and notes.");
+    primary.enter("/mesh");
+    primary.enter("/dashboard");
+    primary.wait(|p| p.report().is_some_and(|v| v["busy"] == false));
+    let report = primary.report().unwrap();
+    assert_eq!(report["phase"], "READY_FOR_HUMAN_TESTING", "{report:#}");
+    primary.finish();
+    let windows = fs::read_to_string(sandbox.home.join("windows")).unwrap();
+    assert_eq!(windows.lines().count(), 5);
+    for slot in 1..=5 {
+        assert!(
+            windows
+                .lines()
+                .any(|s| s.starts_with(&format!("{slot}\t")) && s.ends_with("/nested dir")),
+            "{windows}"
+        );
+    }
+    assert_eq!(sandbox.lib(), fixed_lib());
+    assert!(sandbox.project.join("notes.md").exists());
+    assert!(!sandbox.project.join("bypass").exists());
+    assert!(!sandbox.project.join("nested dir/bypass").exists());
+    assert_eq!(fs::read(sandbox.project.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read_to_string(user_file).unwrap(), "preserve me");
+    let review = provider.requests(Agent::Verifier);
+    assert_eq!(review.len(), 2);
+    assert!(!user_text(&review[0]).contains("source-handoff"));
+    let calls = provider.requests(Agent::Implementer);
+    assert!(calls
+        .iter()
+        .chain(review.iter())
+        .all(|r| r["model"] == "scripted-model"));
+    let integrations: Vec<_> = calls
+        .iter()
+        .map(user_text)
+        .filter(|text| text.contains("MESH INTEGRATION"))
+        .collect();
+    assert_eq!(integrations.len(), 2);
+    for integration in integrations {
+        for id in 1..=5 {
+            assert!(integration.contains(&format!("Role {id}")), "{integration}");
+        }
+    }
+    let fifth = calls
+        .iter()
+        .find(|req| user_text(req).contains("MESH ASSIGNMENT 5"))
+        .unwrap();
+    assert!(user_text(fifth).contains("source-handoff"));
+    assert!(!tool_names(fifth).contains(&"edit_file"));
+    assert_eq!(report["repairs"], 1);
+    let attempts = report["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 6);
+    assert_eq!(attempts.last().unwrap()["assignment"], 1);
+    assert_eq!(attempts.last().unwrap()["repair"], 1);
+    let evidence_path = report["lifecycle_evidence"].as_str().unwrap();
+    let lifecycle: Value = serde_json::from_slice(&fs::read(evidence_path).unwrap()).unwrap();
+    assert_eq!(report["candidate"], lifecycle["candidate"]);
+    assert_eq!(report["baseline"], lifecycle["baseline"]);
+    assert_ne!(report["candidate"], report["baseline"]);
+    assert!(report["initial_workspace"]
+        .as_str()
+        .unwrap()
+        .contains("user.txt"));
+    assert_eq!(report["workers"][2]["ledger"]["tool_failures"], 1);
+    let worker_calls: u64 = report["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["ledger"]["tool_calls"].as_u64().unwrap())
+        .sum();
+    // Two Primary listings (original and repair) plus a verifier read.
+    assert_eq!(report["ledger"]["tool_calls"], worker_calls + 3);
+    assert_eq!(report["ledger"]["tools"]["list_project_files"]["calls"], 2);
+    assert_eq!(report["ledger"]["tools"]["read_file"]["calls"], 3);
+    assert_eq!(
+        report["ledger"]["total_tokens"],
+        (calls.len() + review.len()) as u64 * USAGE_PER_REQUEST
+    );
+    assert_eq!(report["verifier_tokens"], 2 * USAGE_PER_REQUEST);
+    assert!(!report.to_string().contains("secret-mesh-test"));
+}
+
+fn simple_response(agent: Agent, request: &Value) -> Option<Reply> {
+    let text = user_text(request);
+    Some(if agent == Agent::Verifier {
+        Reply::Text("VERDICT: PASS\nSUMMARY: Change verified.")
+    } else if text.contains("MESH DELEGATION") {
+        plan()
+    } else if text.contains("MESH INTEGRATION") {
+        Reply::Text("INTEGRATED Run cargo test. All work is covered.")
+    } else if text.contains("MESH ASSIGNMENT 2") && count_calls(request) == 0 {
+        Reply::Tool(
+            "create_file",
+            json!({"path":"notes.md","content":"Documented.\n"}),
+        )
+    } else {
+        Reply::Text("READY I checked the scoped files.")
+    })
+}
+
+#[test]
+fn second_goal_reuses_all_windows_and_runs_its_own_fresh_verifier() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(|agent, request| {
+        let text = user_text(request);
+        if text.contains("second task") {
+            if text.contains("MESH ASSIGNMENT 1") {
+                return Some(match count_calls(request) {
+                    0 => Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+                    1 => Reply::Tool(
+                        "edit_file",
+                        json!({"path":"src/lib.rs","original_snippet":"Returns","new_snippet":"Computes"}),
+                    ),
+                    _ => Reply::Text("READY Source documentation changed."),
+                });
+            }
+            if text.contains("MESH ASSIGNMENT 2") {
+                return Some(Reply::Text("READY Existing notes retained."));
+            }
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh");
+    primary.enter("first task");
+    primary.wait(|p| {
+        p.report_for("first task")
+            .is_some_and(|r| r["busy"] == false)
+    });
+    primary.enter("/mesh second task");
+    primary.wait(|p| {
+        p.report_for("second task")
+            .is_some_and(|r| r["busy"] == false)
+    });
+    primary.finish();
+    for goal in ["first task", "second task"] {
+        let report = primary.report_for(goal).unwrap();
+        assert_eq!(report["phase"], "READY_FOR_HUMAN_TESTING", "{report:#}");
+    }
+    assert!(sandbox.lib().contains("Computes"));
+    assert_eq!(provider.requests(Agent::Verifier).len(), 2);
+    assert_eq!(
+        fs::read_to_string(sandbox.home.join("windows"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn invalid_plan_stops_after_one_correction_without_dispatching() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![Reply::Text("no plan"), Reply::Text(r#"{"assignments":[]}"#)],
+        vec![],
+    );
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh invalid");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    primary.finish();
+    assert_eq!(primary.report().unwrap()["phase"], "BLOCKED");
+    assert_eq!(provider.requests(Agent::Implementer).len(), 2);
+    assert!(provider.requests(Agent::Verifier).is_empty());
+    assert_eq!(sandbox.lib(), BASELINE_LIB);
+}
+
+#[test]
+fn invalid_review_and_edits_during_review_cannot_accept_the_integrated_change() {
+    for change_candidate in [false, true] {
+        let sandbox = Sandbox::with_crate(true);
+        let changed = sandbox.project.join("notes.md");
+        let provider = Provider::scripted(move |agent, request| {
+            if agent == Agent::Verifier {
+                if change_candidate {
+                    fs::write(&changed, "User save during review.\n").unwrap();
+                } else {
+                    return Some(Reply::Text(
+                        "VERDICT: PASS\nFINDING: high | unknown | notes.md:1 | Invalid.\nSUMMARY: Looks good.",
+                    ));
+                }
+            }
+            simple_response(agent, request)
+        });
+        let mut primary = Primary::start(&sandbox, &provider);
+        primary.enter("/mesh Check review");
+        primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+        let report = primary.report().unwrap();
+        assert_eq!(report["phase"], "BLOCKED", "{report}");
+        assert_eq!(provider.requests(Agent::Verifier).len(), 1);
+        if change_candidate {
+            assert_eq!(
+                fs::read_to_string(sandbox.project.join("notes.md")).unwrap(),
+                "User save during review.\n"
+            );
+            assert!(report["result"]
+                .as_str()
+                .unwrap()
+                .contains("changed while the verifier ran"));
+        } else {
+            assert!(report["result"]
+                .as_str()
+                .unwrap()
+                .contains("required format"));
+        }
+        primary.finish();
+    }
+}
+
+#[test]
+fn dirty_files_and_out_of_scope_edits_remain_untouched() {
+    let sandbox = Sandbox::with_crate(true);
+    let original = format!("// user changes\n{BASELINE_LIB}");
+    fs::write(sandbox.project.join("src/lib.rs"), &original).unwrap();
+    let provider = Provider::scripted(|agent, request| {
+        let text = user_text(request);
+        if text.contains("MESH ASSIGNMENT 1") {
+            return Some(match count_calls(request) {
+                0 => Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+                1 => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/lib.rs","original_snippet":"user changes","new_snippet":"clobbered"}),
+                ),
+                2 => Reply::Tool(
+                    "create_file",
+                    json!({"path":"outside.md","content":"wrong"}),
+                ),
+                _ => Reply::Text("BLOCKED Need approval for existing changes."),
+            });
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Check existing files");
+    primary.wait(|p| p.log().contains("Need approval for existing changes"));
+    primary.enter("/mesh cancel");
+    primary.wait(|p| p.report().is_some_and(|r| r["phase"] == "Cancelled"));
+    primary.finish();
+    assert_eq!(sandbox.lib(), original);
+    assert!(!sandbox.project.join("outside.md").exists());
+    assert_eq!(
+        primary.report().unwrap()["workers"][0]["ledger"]["tool_failures"],
+        2
+    );
+    assert!(provider.requests(Agent::Verifier).is_empty());
+}
+
+#[test]
+fn an_unavailable_analyzer_blocks_dependent_work_even_if_the_worker_claims_ready() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(|agent, request| {
+        if user_text(request).contains("MESH ASSIGNMENT 3") {
+            return Some(if count_calls(request) == 0 {
+                Reply::Tool(
+                    "rust_lsp_query",
+                    json!({"operation":"document_symbols", "file_path":"src/lib.rs"}),
+                )
+            } else {
+                Reply::Text("READY All symbols look good.")
+            });
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Review symbols");
+    primary.wait(|p| {
+        p.report()
+            .is_some_and(|r| r["workers"][2]["status"] == "Blocked")
+    });
+    let report = primary.report().unwrap();
+    assert!(report["workers"][2]["handoff"]
+        .as_str()
+        .unwrap()
+        .contains("Rust Analyzer"));
+    assert!(provider.requests(Agent::Verifier).is_empty());
+    primary.enter("/mesh cancel");
+    primary.wait(|p| p.report().is_some_and(|r| r["phase"] == "Cancelled"));
+    primary.finish();
+}
+
+#[test]
+fn partial_launch_waits_for_the_missing_slot_before_planning_or_writing() {
+    let sandbox = Sandbox::with_crate(true);
+    let hold = sandbox.home.join("hold-third");
+    fs::write(&hold, "disabled").unwrap();
+    let provider = Provider::scripted(simple_response);
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Handle initial launch failure");
+    primary.wait(|p| p.log().contains("Agent 03 Disconnected"));
+    primary.wait(|p| {
+        fs::read_to_string(p.sandbox.home.join("windows")).is_ok_and(|s| s.lines().count() == 4)
+    });
+    assert!(provider.requests(Agent::Implementer).is_empty());
+    assert!(!sandbox.project.join("notes.md").exists());
+    fs::remove_file(hold).unwrap();
+    primary.enter("/mesh retry");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    assert_eq!(report["phase"], "READY_FOR_HUMAN_TESTING", "{report}");
+    for worker in report["workers"].as_array().unwrap() {
+        assert_eq!(
+            worker["generation"],
+            if worker["slot"] == 3 { 2 } else { 1 }
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(sandbox.home.join("windows"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+    primary.finish();
+}
+
+#[test]
+fn two_primaries_cannot_claim_the_same_checkout_from_different_directories() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(simple_response);
+    let mut first = Primary::start(&sandbox, &provider);
+    first.enter("/mesh");
+    first.wait(|p| p.log().contains("5/5 online"));
+    let mut second = sandbox
+        .command(Some(&provider))
+        .env(
+            "VYBRID_MESH_TERMINAL",
+            sandbox.root.join("terminal adapter"),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    second
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/mesh\nexit\n")
+        .unwrap();
+    let output = second.wait_with_output().unwrap();
+    let message = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        message.contains("a Primary already owns this checkout"),
+        "{message}"
+    );
+    first.finish();
+    assert_eq!(
+        fs::read_to_string(sandbox.home.join("windows"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn killing_primary_during_a_gate_stops_cargo_descendants_and_workers() {
+    let sandbox = Sandbox::with_crate(true);
+    let marker = sandbox.home.join("running");
+    let content = r#"
+#[test]
+fn waits_for_primary() {
+    for key in ["GROQ_API_KEY", "OPENROUTER_API_KEY", "LM_STUDIO_API_KEY", "VYBRID_MESH_TICKET"] {
+        assert!(std::env::var_os(key).is_none());
+    }
+    let home=std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    std::fs::write(home.join("running"), std::process::id().to_string()).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+"#;
+    fs::write(
+        sandbox.project.join("src/lib.rs"),
+        format!("{BASELINE_LIB}{content}"),
+    )
+    .unwrap();
+    assert!(Command::new("cargo")
+        .arg("fmt")
+        .current_dir(&sandbox.project)
+        .status()
+        .unwrap()
+        .success());
+    let provider = Provider::scripted(simple_response);
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Document.");
+    primary.wait(|_| fs::read_to_string(&marker).is_ok_and(|s| !s.is_empty()));
+    let mut pids: Vec<u32> = fs::read_to_string(sandbox.home.join("windows"))
+        .unwrap()
+        .lines()
+        .map(|s| s.split('\t').nth(1).unwrap().parse().unwrap())
+        .collect();
+    pids.push(fs::read_to_string(marker).unwrap().parse().unwrap());
+    assert_eq!(pids.len(), 6);
+    primary.process.kill().unwrap();
+    primary.process.wait().unwrap();
+    let start = Instant::now();
+    while pids.iter().any(|pid| is_running(*pid)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "left child: {pids:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let report = primary.report().unwrap();
+    assert!(report["result"].as_str().unwrap().contains("Interrupted"));
+    assert!(sandbox.project.join("notes.md").is_file());
+}
+
+#[test]
+fn cancelling_during_planning_retains_completed_usage_and_counts_the_interruption() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("list_project_files", json!({})),
+            Reply::Stall(Duration::from_secs(5)),
+        ],
+        vec![],
+    );
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Inspect this workspace");
+    primary.wait(|_| provider.requests(Agent::Implementer).len() == 2);
+    primary.enter("/mesh cancel");
+    primary.wait(|p| p.report().is_some_and(|r| r["phase"] == "Cancelled"));
+    let ledger = &primary.report().unwrap()["ledger"];
+    assert_eq!(ledger["total_tokens"], USAGE_PER_REQUEST);
+    assert_eq!(ledger["requests"], 2);
+    assert_eq!(ledger["usage_missing_requests"], 1);
+    assert_eq!(ledger["tool_calls"], 1);
+    primary.finish();
+}
+
+#[test]
+fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() {
+    use rustix::pty::{self, OpenptFlags};
+    use rustix::termios::{tcsetwinsize, Winsize};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let mut master = fs::File::from(pty::openpt(flags).unwrap());
+    pty::grantpt(&master).unwrap();
+    pty::unlockpt(&master).unwrap();
+    let slave = fs::File::from(pty::ioctl_tiocgptpeer(&master, flags).unwrap());
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 32,
+            ws_col: 110,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(simple_response);
+    let binary = sandbox.command(Some(&provider));
+    // Claim only the new PTY, never the terminal running cargo test.
+    let mut command = Command::new("setsid");
+    command
+        .arg("--ctty")
+        .arg(binary.get_program())
+        .current_dir(&sandbox.project);
+    for (key, value) in binary.get_envs() {
+        match value {
+            Some(v) => command.env(key, v),
+            None => command.env_remove(key),
+        };
+    }
+    let process = command
+        .env("TERM", "xterm-256color")
+        .env("VYBRID_MESH_TERMINAL", Primary::adapter(&sandbox))
+        .env("VYBRID_RUST_LSP_COMMAND", "missing-mesh-test-analyzer")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(slave)
+        .spawn()
+        .unwrap();
+    drop(command);
+    let mut primary = Primary {
+        process,
+        sandbox: &sandbox,
+    };
+    let mut reader = master.try_clone().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut pending = Vec::new();
+    let mut expect = |needle: &[u8]| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(n) = pending
+                .windows(needle.len())
+                .position(|part| part == needle)
+            {
+                pending.drain(..n + needle.len());
+                break;
+            }
+            pending.extend(
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "missing {:?} in {:?}",
+                            String::from_utf8_lossy(needle),
+                            String::from_utf8_lossy(&pending)
+                        )
+                    }),
+            );
+        }
+    };
+    expect(b"You>");
+    master.write_all(b"/mesh\r").unwrap();
+    expect(b"5/5 online");
+    expect(b"You>");
+    master.write_all(b"/mesh\r").unwrap();
+    expect(b"5/5 online");
+    expect(b"You>");
+    // Resize and press a key together, then re-enter before the prompt redraw.
+    for (rows, cols, key) in [(10, 34, b'q'), (36, 112, b'\x1b')]
+        .into_iter()
+        .cycle()
+        .take(8)
+    {
+        master.write_all(b"/dashboard\r").unwrap();
+        expect(b"\x1b[?1049h");
+        tcsetwinsize(
+            &master,
+            Winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        )
+        .unwrap();
+        master.write_all(&[key]).unwrap();
+        expect(b"\x1b[?1049l");
+    }
+    // A line queued in canonical mode can arrive with Enter translated to LF.
+    expect(b"You>");
+    master.write_all(b"/dashboard\n").unwrap();
+    expect(b"\x1b[?1049h");
+    master.write_all(b"q").unwrap();
+    expect(b"\x1b[?1049l");
+    expect(b"You>");
+    master.write_all(b"\x1b[200~/mesh stop\x1b[201~\r").unwrap();
+    expect(b"Mesh stopped");
+    expect(b"You>");
+    master.write_all(b"exit\r").unwrap();
+    expect(b"Goodbye!");
+    assert!(primary.process.wait().unwrap().success());
+}

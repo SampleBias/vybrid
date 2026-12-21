@@ -9,6 +9,33 @@
 //! foreground group and out of the group a supervising program kills, so
 //! Ctrl+C and such a kill would no longer reach it.
 
+/// Provider keys and mesh credentials have no place in project tools.
+pub fn strip_credentials(cmd: &mut tokio::process::Command) {
+    for key in [
+        "GROQ_API_KEY",
+        "LM_STUDIO_API_KEY",
+        "OPENROUTER_API_KEY",
+        "SERPAPI_KEY",
+        "VYBRID_MESH_TICKET",
+        "VYBRID_MESH_VERIFIER",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
+#[cfg(unix)]
+tokio::task_local! {
+    pub static CANCELLATION: tokio_util::sync::CancellationToken;
+}
+
+pub async fn cancelled() {
+    #[cfg(unix)]
+    if let Ok(token) = CANCELLATION.try_with(Clone::clone) {
+        return token.cancelled().await;
+    }
+    std::future::pending().await
+}
+
 /// Kill `root` and every process descended from it.
 ///
 /// `root` must be a child of this process that has not been waited for, so

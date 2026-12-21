@@ -206,6 +206,7 @@ impl RustLspManager {
         let args = parts.collect::<Vec<_>>();
 
         let mut cmd = Command::new(program);
+        crate::process_tree::strip_credentials(&mut cmd);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -329,25 +330,55 @@ impl RustLspManager {
     }
 
     pub async fn query(&self, query: RustLspQuery) -> Result<String> {
+        self.query_with_text(query, None).await
+    }
+
+    /// Use an already authorized document snapshot when the caller owns file access.
+    pub async fn query_with_text(
+        &self,
+        query: RustLspQuery,
+        text: Option<String>,
+    ) -> Result<String> {
         if !self.is_connected().await {
             return Ok(self.status().await.summary());
         }
 
+        let document = match (&query.operation, query.file_path.as_deref(), text) {
+            (RustLspOperation::Status, _, _) | (_, None, _) => None,
+            (_, Some(path), Some(text)) => {
+                Some(self.sync_document(&normalize_path(path), &text).await?)
+            }
+            (_, Some(path), None) => Some(self.open_document(path).await?),
+        };
+        let uri = || {
+            document
+                .clone()
+                .context("rust_lsp_query: file_path is required")
+        };
+        let position = || -> Result<_> {
+            let line = query
+                .line
+                .context("rust_lsp_query: line is required for this operation")?;
+            let character = query
+                .character
+                .context("rust_lsp_query: character is required for this operation")?;
+            Ok((uri()?, json!({"line":line,"character":character})))
+        };
         match query.operation {
             RustLspOperation::Status => Ok(self.status().await.summary()),
-            RustLspOperation::Diagnostics => self.diagnostics(query.file_path.as_deref()).await,
+            RustLspOperation::Diagnostics => self.diagnostics(document).await,
             RustLspOperation::Hover => {
-                let (uri, position) = self.require_text_position(&query).await?;
+                let (uri, position) = position()?;
                 self.call_text_position("textDocument/hover", uri, position)
                     .await
             }
             RustLspOperation::Definition => {
-                let (uri, position) = self.require_text_position(&query).await?;
+                let (uri, position) = position()?;
                 self.call_text_position("textDocument/definition", uri, position)
                     .await
             }
             RustLspOperation::References => {
-                let (uri, position) = self.require_text_position(&query).await?;
+                let (uri, position) = position()?;
                 let result = self
                     .request(
                         "textDocument/references",
@@ -361,9 +392,7 @@ impl RustLspManager {
                 Ok(truncate_json("references", &result))
             }
             RustLspOperation::DocumentSymbols => {
-                let uri = self
-                    .require_text_document(query.file_path.as_deref())
-                    .await?;
+                let uri = uri()?;
                 let result = self
                     .request(
                         "textDocument/documentSymbol",
@@ -373,12 +402,12 @@ impl RustLspManager {
                 Ok(truncate_json("document symbols", &result))
             }
             RustLspOperation::Completion => {
-                let (uri, position) = self.require_text_position(&query).await?;
+                let (uri, position) = position()?;
                 self.call_text_position("textDocument/completion", uri, position)
                     .await
             }
             RustLspOperation::CodeActions => {
-                let (uri, position) = self.require_text_position(&query).await?;
+                let (uri, position) = position()?;
                 let result = self
                     .request(
                         "textDocument/codeAction",
@@ -392,9 +421,7 @@ impl RustLspManager {
                 Ok(truncate_json("code actions", &result))
             }
             RustLspOperation::Formatting => {
-                let uri = self
-                    .require_text_document(query.file_path.as_deref())
-                    .await?;
+                let uri = uri()?;
                 let result = self
                     .request(
                         "textDocument/formatting",
@@ -407,25 +434,6 @@ impl RustLspManager {
                 Ok(truncate_json("formatting edits", &result))
             }
         }
-    }
-
-    async fn require_text_position(&self, query: &RustLspQuery) -> Result<(String, Value)> {
-        let uri = self
-            .require_text_document(query.file_path.as_deref())
-            .await?;
-        let line = query
-            .line
-            .ok_or_else(|| anyhow!("rust_lsp_query: line is required for this operation"))?;
-        let character = query
-            .character
-            .ok_or_else(|| anyhow!("rust_lsp_query: character is required for this operation"))?;
-        Ok((uri, json!({ "line": line, "character": character })))
-    }
-
-    async fn require_text_document(&self, file_path: Option<&str>) -> Result<String> {
-        let file_path =
-            file_path.ok_or_else(|| anyhow!("rust_lsp_query: file_path is required"))?;
-        self.open_document(file_path).await
     }
 
     async fn call_text_position(
@@ -448,11 +456,16 @@ impl RustLspManager {
 
     async fn open_document(&self, file_path: &str) -> Result<String> {
         let path = normalize_path(file_path);
-        let uri = path_to_file_uri(&path)?;
-        let mut opened = self.inner.opened_documents.lock().await;
         let text = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("rust_lsp_query: failed to read {}", path.display()))?;
+        self.sync_document(&path, &text).await
+    }
+
+    /// Keep a shared server current even when the next query targets another file.
+    pub async fn sync_document(&self, path: &Path, text: &str) -> Result<String> {
+        let uri = path_to_file_uri(path)?;
+        let mut opened = self.inner.opened_documents.lock().await;
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let fingerprint = hasher.finish();
@@ -489,12 +502,7 @@ impl RustLspManager {
         Ok(uri)
     }
 
-    async fn diagnostics(&self, file_path: Option<&str>) -> Result<String> {
-        let uri = if let Some(path) = file_path {
-            Some(self.open_document(path).await?)
-        } else {
-            None
-        };
+    async fn diagnostics(&self, uri: Option<String>) -> Result<String> {
         let diagnostics = self.inner.diagnostics.lock().await;
         if diagnostics.is_empty() {
             return Ok("No Rust LSP diagnostics have been published yet.".to_string());
@@ -557,10 +565,14 @@ impl RustLspManager {
             .ok_or_else(|| anyhow!("Rust LSP is not connected"))?;
         drop(process);
 
-        let mut stdin = stdin.lock().await;
-        stdin.write_all(header.as_bytes()).await?;
-        stdin.write_all(&body).await?;
-        stdin.flush().await?;
+        timeout(REQUEST_TIMEOUT, async {
+            let mut stdin = stdin.lock().await;
+            stdin.write_all(header.as_bytes()).await?;
+            stdin.write_all(&body).await?;
+            stdin.flush().await
+        })
+        .await
+        .context("rust-analyzer input timed out")??;
         Ok(())
     }
 

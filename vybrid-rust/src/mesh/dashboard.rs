@@ -1,0 +1,479 @@
+use super::control::{Status, View};
+use super::{clean, Board, COUNT};
+use crossterm::{
+    cursor::{Hide, MoveTo, Show},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
+    execute, queue,
+    style::{Color, Print, ResetColor, SetForegroundColor},
+    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use std::io::{self, IsTerminal, Write};
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+const MINT: Color = Color::Rgb {
+    r: 94,
+    g: 225,
+    b: 185,
+};
+const ACCENT: Color = Color::Rgb {
+    r: 208,
+    g: 153,
+    b: 255,
+};
+const MUTED: Color = Color::Rgb {
+    r: 151,
+    g: 164,
+    b: 192,
+};
+const WARN: Color = Color::Rgb {
+    r: 251,
+    g: 184,
+    b: 99,
+};
+const TEXT: Color = Color::Rgb {
+    r: 226,
+    g: 231,
+    b: 245,
+};
+
+fn fit(text: &str, width: usize) -> String {
+    let text = clean(text, 2048);
+    let mut value = String::new();
+    let mut used = 0;
+    for cluster in text.graphemes(true) {
+        let size = cluster.width();
+        if used + size > width {
+            break;
+        }
+        used += size;
+        value.push_str(cluster);
+    }
+    value.push_str(&" ".repeat(width - used));
+    value
+}
+
+fn elapsed(seconds: u64) -> String {
+    format!("{:02}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn rows(v: &View, selected: usize, inspect: bool, width: usize) -> Vec<(Color, String)> {
+    let width = width.min(140);
+    let mut lines = Vec::new();
+    let short = width < 76;
+    lines.push((
+        ACCENT,
+        format!(
+            " VYBRID   MESH   Primary    {}/5 online    UT on    {}",
+            v.online(),
+            elapsed(v.started.elapsed().as_secs())
+        ),
+    ));
+    lines.push((
+        MINT,
+        format!(" {}   •   Rust Analyzer {}", v.state(), v.lsp),
+    ));
+    lines.push((
+        TEXT,
+        format!(
+            " {}  /  {}   •   limit {} in flight   •   {} tokens",
+            v.selection.provider, v.selection.model, v.selection.capacity, v.ledger.total_tokens
+        ),
+    ));
+    lines.push((MUTED, format!(" {}", v.cwd.display())));
+    lines.push((
+        TEXT,
+        format!(
+            " Goal   {}",
+            if v.goal.is_empty() {
+                "Waiting for a task"
+            } else {
+                &v.goal
+            }
+        ),
+    ));
+    lines.push((MUTED, "─".repeat(width)));
+    if !short {
+        lines.push((
+            MUTED,
+            format!(
+                "    ID   {}  {}  {}   Tokens",
+                fit("Assignment", 21),
+                fit("State", 12),
+                fit("Latest activity", width.saturating_sub(56))
+            ),
+        ));
+    }
+    for w in &v.workers {
+        let color = match w.status {
+            Status::Blocked | Status::Disconnected => WARN,
+            _ if w.slot == selected => ACCENT,
+            Status::Ready => MINT,
+            Status::Idle | Status::Stopped => MUTED,
+            _ => TEXT,
+        };
+        let state = format!("{:?}", w.status);
+        let title = w
+            .assignment
+            .as_ref()
+            .map(|a| a.title.as_str())
+            .unwrap_or("Subagent");
+        let mark = if selected == w.slot { "▸" } else { " " };
+        let row = if short {
+            format!(" {mark} {:02}  {}  {}", w.slot, fit(&state, 12), w.activity)
+        } else {
+            format!(
+                " {mark}  {:02}   {}  {}  {}  {:>7}",
+                w.slot,
+                fit(title, 21),
+                fit(&state, 12),
+                fit(&w.activity, width.saturating_sub(56)),
+                w.ledger.total_tokens
+            )
+        };
+        lines.push((color, row));
+    }
+    lines.push((MUTED, "─".repeat(width)));
+    lines.push((TEXT, format!(" Gates   {}", v.gates)));
+    lines.push((
+        TEXT,
+        format!(
+            " Review  {}   •   Repairs {}/{}",
+            v.review, v.repairs, v.repair_limit
+        ),
+    ));
+    if inspect {
+        let w = &v.workers[selected - 1];
+        lines.push((
+            ACCENT,
+            format!(
+                " Agent {:02}   •   Generation {}   •   Updated {} ago   •   {} calls, {} failed",
+                w.slot,
+                w.generation,
+                elapsed(w.updated.elapsed().as_secs()),
+                w.ledger.tool_calls,
+                w.ledger.tool_failures
+            ),
+        ));
+        if let Some(a) = &w.assignment {
+            lines.push((TEXT, format!(" {}  {}", a.title, a.instructions)));
+            lines.push((
+                MUTED,
+                format!(
+                    " Owns  {}   •   Needs {:?}",
+                    if a.files.is_empty() {
+                        "Read only".into()
+                    } else {
+                        a.files.join(", ")
+                    },
+                    a.depends_on
+                ),
+            ));
+            lines.push((MUTED, format!(" Evidence   {}", a.evidence)));
+        }
+        lines.push((TEXT, format!(" Changed   {}", w.files.join(", "))));
+        lines.push((MINT, format!(" Handoff   {}", w.handoff)));
+        for msg in w.history.iter().rev() {
+            lines.push((MUTED, format!("   ·  {msg}")));
+        }
+    } else {
+        if !v.result.is_empty() {
+            for line in v.result.lines().take(6) {
+                lines.push((TEXT, format!(" {line}")));
+            }
+        }
+        lines.push((
+            MUTED,
+            format!(
+                " {}   •   reasoning {}   •   context {}   •   output {}",
+                v.selection.endpoint,
+                v.selection.reasoning.as_deref().unwrap_or("default"),
+                v.selection.context,
+                v.selection.completion
+            ),
+        ));
+        if let Some(path) = &v.evidence {
+            lines.push((MUTED, format!(" Report  {}", path.display())));
+        }
+        if v.ledger.usage_missing_requests > 0 {
+            lines.push((
+                WARN,
+                format!(
+                    " Requests missing usage: {} • tokens are a lower bound",
+                    v.ledger.usage_missing_requests
+                ),
+            ));
+        }
+    }
+    lines
+}
+
+pub(super) fn summary(v: &View) -> String {
+    let mut lines = vec![
+        format!(
+            "Primary • {} • {}/5 online • UT on • Rust Analyzer {}",
+            v.state(),
+            v.online(),
+            v.lsp
+        ),
+        format!(
+            "{} / {}  •  {} tokens  •  {} requests  •  {} missing usage",
+            v.selection.provider,
+            v.selection.model,
+            v.ledger.total_tokens,
+            v.ledger.requests,
+            v.ledger.usage_missing_requests
+        ),
+    ];
+    for w in &v.workers {
+        let title = w
+            .assignment
+            .as_ref()
+            .map(|a| clean(&a.title, 120))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {:02}  {:?}  {}  {}  {}",
+            w.slot,
+            w.status,
+            title,
+            w.files.join(", "),
+            w.activity
+        ));
+    }
+    if !v.result.is_empty() {
+        lines.push(v.result.clone());
+    }
+    if let Some(path) = &v.evidence {
+        lines.push(format!("Mesh report  {}", path.display()));
+    }
+    lines.join("\n")
+}
+
+enum Mode {
+    Browse,
+    Guide(String),
+    Reassign,
+    Confirm(String, String),
+}
+
+pub(super) struct Dashboard {
+    selected: usize,
+    inspect: bool,
+    mode: Mode,
+    notice: String,
+}
+
+impl Drop for Dashboard {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            ResetColor,
+            Show,
+            LeaveAlternateScreen
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+impl Dashboard {
+    pub fn open() -> io::Result<Option<Self>> {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Ok(None);
+        }
+        terminal::enable_raw_mode()?;
+        let screen = Self {
+            selected: 1,
+            inspect: false,
+            mode: Mode::Browse,
+            notice: String::new(),
+        };
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            Hide,
+            Clear(ClearType::All)
+        )?;
+        Ok(Some(screen))
+    }
+
+    pub fn notify(&mut self, msg: &str) {
+        self.notice = clean(msg, 200);
+    }
+
+    fn draw(&self, v: &View) -> io::Result<()> {
+        let (width, height) = terminal::size()?;
+        let width = usize::from(width.saturating_sub(1));
+        let height = usize::from(height);
+        let mut lines = rows(v, self.selected, self.inspect, width);
+        let hint = match &self.mode {
+            Mode::Browse if width < 76 => " ↑↓  Enter  g guide  p pause  r retry  q back".into(),
+            Mode::Browse => {
+                " ↑↓ select   Enter inspect   g guide   p pause/resume   r retry   q return".into()
+            }
+            Mode::Guide(s) => format!(" Guide {:02} › {s}▏", self.selected),
+            Mode::Reassign => " Transfer to ready agent 1–5   Esc back".into(),
+            Mode::Confirm(_, label) => format!(" {label}   y confirm / n back"),
+        };
+        if height < 15 {
+            lines = std::iter::once((MINT, format!(" {}/5  {}  UT on", v.online(), v.state())))
+                .chain(v.workers.iter().map(|w| {
+                    (
+                        if w.slot == self.selected {
+                            ACCENT
+                        } else {
+                            TEXT
+                        },
+                        format!(
+                            " {} {:02} {:?}  {}",
+                            if w.slot == self.selected { "▸" } else { " " },
+                            w.slot,
+                            w.status,
+                            w.activity
+                        ),
+                    )
+                }))
+                .collect();
+        }
+        lines.resize(height.saturating_sub(3), (TEXT, String::new()));
+        lines.push((WARN, format!(" {}", self.notice)));
+        lines.push((
+            MUTED,
+            " a reassign   l retry LSP   c cancel task   s stop mesh".into(),
+        ));
+        lines.push((MINT, hint));
+        let mut out = io::stdout().lock();
+        for (i, (color, line)) in lines.into_iter().take(height).enumerate() {
+            queue!(
+                out,
+                MoveTo(0, i as u16),
+                SetForegroundColor(color),
+                Print(fit(&line, width))
+            )?;
+        }
+        queue!(out, ResetColor)?;
+        out.flush()
+    }
+
+    pub fn command(&mut self, board: &Board) -> io::Result<Option<String>> {
+        let mut updates = board.events();
+        let mut last = Instant::now();
+        let mut redraw = true;
+        loop {
+            if redraw
+                || last.elapsed() >= Duration::from_secs(1)
+                || updates.has_changed().unwrap_or(false)
+            {
+                let view = updates.borrow_and_update().clone();
+                self.draw(&view)?;
+                last = Instant::now();
+                redraw = false;
+            }
+            if !event::poll(Duration::from_millis(125))? {
+                continue;
+            }
+            redraw = true;
+            let key = match event::read()? {
+                Event::Key(key) => key,
+                Event::Paste(value) => {
+                    if let Mode::Guide(text) = &mut self.mode {
+                        text.push_str(&clean(&value, 2048));
+                        text.truncate(text.floor_char_boundary(2048));
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if key.kind == KeyEventKind::Release {
+                continue;
+            }
+            self.notice.clear();
+            let code = if key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                KeyCode::Esc
+            } else {
+                key.code
+            };
+            match &mut self.mode {
+                Mode::Guide(text) => match code {
+                    KeyCode::Enter if !text.trim().is_empty() => {
+                        let command = format!("guide {} {text}", self.selected);
+                        self.mode = Mode::Browse;
+                        return Ok(Some(command));
+                    }
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    KeyCode::Char(ch) if !ch.is_control() && text.len() < 2048 => text.push(ch),
+                    KeyCode::Esc => self.mode = Mode::Browse,
+                    _ => {}
+                },
+                Mode::Confirm(command, _) => {
+                    let answer = matches!(code, KeyCode::Char('y' | 'Y')).then(|| command.clone());
+                    self.mode = Mode::Browse;
+                    if answer.is_some() {
+                        return Ok(answer);
+                    }
+                }
+                Mode::Reassign => match code {
+                    KeyCode::Char(to @ '1'..='5') => {
+                        self.mode = Mode::Confirm(
+                            format!("reassign {} {to}", self.selected),
+                            format!("Reassign {:02} to {to}?", self.selected),
+                        );
+                    }
+                    KeyCode::Esc => self.mode = Mode::Browse,
+                    _ => {}
+                },
+                Mode::Browse => match code {
+                    KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+                    KeyCode::Down | KeyCode::Char('j') => self.selected = self.selected % COUNT + 1,
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.selected = (self.selected + COUNT - 2) % COUNT + 1
+                    }
+                    KeyCode::Enter => self.inspect = !self.inspect,
+                    KeyCode::Char('g') => self.mode = Mode::Guide(String::new()),
+                    KeyCode::Char('a') => self.mode = Mode::Reassign,
+                    KeyCode::Char('c') => {
+                        self.mode =
+                            Mode::Confirm("cancel".into(), "Cancel task and preserve edits?".into())
+                    }
+                    KeyCode::Char('s') => {
+                        self.mode = Mode::Confirm("stop".into(), "Close all five workers?".into())
+                    }
+                    KeyCode::Char('p') => {
+                        return Ok(Some(
+                            if board.view().paused {
+                                "resume"
+                            } else {
+                                "pause"
+                            }
+                            .into(),
+                        ))
+                    }
+                    KeyCode::Char('r') => return Ok(Some(format!("retry {}", self.selected))),
+                    KeyCode::Char('l') => return Ok(Some("lsp".into())),
+                    _ => {}
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clipping_preserves_graphemes_and_strips_controls() {
+        assert_eq!(fit("a界b", 3), "a界");
+        assert_eq!(fit("a界b", 2), "a ");
+        assert_eq!(fit("\x1b\nb", 3), "  b");
+        assert_eq!(fit("abc", 0), "");
+    }
+}

@@ -85,7 +85,13 @@ impl Ledger {
         }
     }
 
-    fn record_tool(&mut self, name: &str, success: bool, bytes: usize, elapsed_ms: u128) {
+    pub(crate) fn record_tool(
+        &mut self,
+        name: &str,
+        success: bool,
+        bytes: usize,
+        elapsed_ms: u128,
+    ) {
         self.tool_calls += 1;
         let tool = self.tools.entry(name.to_owned()).or_default();
         tool.calls += 1;

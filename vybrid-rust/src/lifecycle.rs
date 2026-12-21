@@ -212,10 +212,24 @@ pub fn is_cargo_project(root: &Path) -> bool {
 
 /// Run the gates in order. The exit status decides each result; no model is involved.
 pub async fn run_gates(root: &Path, gates: &[Gate], store: &ToolOutputStore) -> Vec<GateResult> {
+    run_gates_observed(root, gates, store, |_, _| std::future::ready(Some(()))).await
+}
+
+/// Report each gate boundary. Stopping early leaves gates missing, which
+/// assessment treats as incomplete evidence.
+pub async fn run_gates_observed<P, F: std::future::Future<Output = Option<P>>>(
+    root: &Path,
+    gates: &[Gate],
+    store: &ToolOutputStore,
+    mut start: impl FnMut(Gate, String) -> F,
+) -> Vec<GateResult> {
     let cargo_project = is_cargo_project(root);
     let mut results = Vec::with_capacity(gates.len());
     let mut compiles = true;
     for &gate in gates {
+        let Some(_permit) = start(gate, gate_line(&results)).await else {
+            break;
+        };
         let started = Instant::now();
         let (status, detail) = if !cargo_project {
             (
@@ -619,13 +633,15 @@ pub fn assess(gates: &[GateResult], review: Option<&Review>, blockers: &[String]
 /// Wait for `child` and collect what it wrote to its pipes. A child still
 /// running after `limit` is killed with every process it started, and that is
 /// an error.
-async fn finish_within(mut child: Child, limit: Duration) -> Result<Output> {
+pub(crate) async fn finish_within(mut child: Child, limit: Duration) -> Result<Output> {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let finished = tokio::time::timeout(limit, async {
-        tokio::try_join!(child.wait(), read_pipe(&mut stdout), read_pipe(&mut stderr))
-    })
-    .await;
+    let finished = tokio::select! {
+        result=tokio::time::timeout(limit, async {
+            tokio::try_join!(child.wait(), read_pipe(&mut stdout), read_pipe(&mut stderr))
+        })=>result.map_err(|_|anyhow!("timed out after {limit:?}")),
+        _=process_tree::cancelled()=>Err(anyhow!("cancelled")),
+    };
     match finished {
         Ok(finished) => {
             let (status, stdout, stderr) = finished.context("could not wait for the process")?;
@@ -635,14 +651,14 @@ async fn finish_within(mut child: Child, limit: Duration) -> Result<Output> {
                 stderr,
             })
         }
-        Err(_) => {
+        Err(reason) => {
             // `id` is `None` once the child has been waited for. Its ID may
             // then belong to another process, which must not be signalled.
             if let Some(process) = child.id() {
                 process_tree::kill(process).await;
             }
             let _ = child.kill().await;
-            bail!("timed out after {limit:?}")
+            Err(reason)
         }
     }
 }
@@ -655,7 +671,7 @@ async fn read_pipe(pipe: &mut Option<impl AsyncRead + Unpin>) -> std::io::Result
     Ok(bytes)
 }
 
-async fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
+pub(crate) async fn git(root: &Path, args: &[&str], index: Option<&Path>) -> Result<String> {
     git_within(root, args, index, GIT_TIME_LIMIT).await
 }
 
@@ -666,6 +682,7 @@ async fn git_within(
     limit: Duration,
 ) -> Result<String> {
     let mut command = Command::new("git");
+    process_tree::strip_credentials(&mut command);
     command
         .args(args)
         .current_dir(root)
@@ -718,6 +735,34 @@ pub struct Snapshot {
     tree: String,
     /// Submodules and embedded repositories, by path relative to `top`.
     nested: Vec<(String, Snapshot)>,
+}
+
+impl Snapshot {
+    /// Paths changed in the outer checkout. A nested repository changing
+    /// independently cannot be attributed to a mesh write.
+    pub async fn changed_paths(&self, later: &Self) -> Result<Vec<PathBuf>> {
+        if self.top != later.top || self.nested != later.nested {
+            bail!("the checkout or a nested repository changed");
+        }
+        let paths = git(
+            &self.top,
+            &[
+                "diff-tree",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "-r",
+                &self.tree,
+                &later.tree,
+            ],
+            None,
+        )
+        .await?;
+        Ok(paths
+            .split_terminator('\0')
+            .map(|path| self.top.join(path))
+            .collect())
+    }
 }
 
 /// Snapshot the working tree: every tracked and untracked file in the
@@ -1080,10 +1125,18 @@ struct VerifierOutput {
 /// Run the verifier as a separate headless process and read its verdict. Every
 /// failure to obtain a verdict becomes a blocked review.
 pub async fn run_verifier(job: VerifierJob<'_>) -> ReviewRecord {
+    run_verifier_with(job, |_| {}).await
+}
+
+/// Start the same verifier with a caller-supplied child environment.
+pub async fn run_verifier_with(
+    job: VerifierJob<'_>,
+    configure: impl FnOnce(&mut Command),
+) -> ReviewRecord {
     let log = job.evidence_dir.join(format!("{}.log", job.label));
     let failed =
         |error: anyhow::Error| Review::blocked(format!("the verifier process failed: {error:#}"));
-    let (review, model, tokens) = match verifier_output(&job, &log).await {
+    let (review, model, tokens) = match verifier_output(&job, &log, configure).await {
         Ok(output) => (
             // The whole reply is parsed: a shortened one could lose a finding.
             output.reply.map_or_else(failed, |text| parse_review(&text)),
@@ -1103,7 +1156,11 @@ pub async fn run_verifier(job: VerifierJob<'_>) -> ReviewRecord {
 }
 
 /// Start the verifier and read its run report. `Err` means there is no report.
-async fn verifier_output(job: &VerifierJob<'_>, log: &Path) -> Result<VerifierOutput> {
+async fn verifier_output(
+    job: &VerifierJob<'_>,
+    log: &Path,
+    configure: impl FnOnce(&mut Command),
+) -> Result<VerifierOutput> {
     tokio::fs::create_dir_all(job.evidence_dir)
         .await
         .context("could not create the evidence directory")?;
@@ -1116,6 +1173,7 @@ async fn verifier_output(job: &VerifierJob<'_>, log: &Path) -> Result<VerifierOu
         .arg("--report")
         .arg(&report)
         .args(["--model", job.model]);
+    configure(&mut command);
     let mut child = command
         .current_dir(job.root)
         .stdin(Stdio::piped())

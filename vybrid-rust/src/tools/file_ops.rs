@@ -404,6 +404,31 @@ pub fn edit_file_with_context_options(
     let content = fs::read_to_string(&normalized)
         .map_err(|e| anyhow::anyhow!("Failed to read '{}': {}", path, e))?;
 
+    let (updated, preview) = prepare_edit(
+        content,
+        path,
+        original_snippet,
+        new_snippet,
+        context_before,
+        context_after,
+    )?;
+    if dry_run {
+        return Ok(format!("Dry run: no file written.\n{}", preview));
+    }
+    fs::write(&normalized, updated)
+        .map_err(|e| anyhow::anyhow!("Failed to write '{}': {}", path, e))?;
+    Ok(format!("Successfully edited '{}'\n{}", path, preview))
+}
+
+/// Prepare an exact-context edit without touching the filesystem.
+pub fn prepare_edit(
+    content: String,
+    path: &str,
+    original_snippet: &str,
+    new_snippet: &str,
+    context_before: Option<&str>,
+    context_after: Option<&str>,
+) -> Result<(String, String)> {
     // Check for the snippet
     let matches: Vec<usize> = content
         .match_indices(original_snippet)
@@ -447,20 +472,12 @@ pub fn edit_file_with_context_options(
         path, original_snippet, new_snippet
     );
 
-    if dry_run {
-        return Ok(format!("Dry run: no file written.\n{}", preview));
-    }
-
-    // Write the updated content
     let mut updated_content = content;
     updated_content.replace_range(
         match_start..match_start + original_snippet.len(),
         new_snippet,
     );
-    fs::write(&normalized, &updated_content)
-        .map_err(|e| anyhow::anyhow!("Failed to write '{}': {}", path, e))?;
-
-    Ok(format!("Successfully edited '{}'\n{}", path, preview))
+    Ok((updated_content, preview))
 }
 
 fn filter_matches_by_context(

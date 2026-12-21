@@ -44,11 +44,32 @@ vybrid
 | `/menu` | Configure providers, models, and Rust LSP |
 | `/add <path>` | Add a file to the conversation |
 | `/ut <task>` | Run a task with checks and independent review |
+| `/mesh [task]` | Make this window Primary and open five Vybrid workers |
+| `/dashboard` | Inspect and control the active mesh in Primary |
+| `/mesh cancel` | End the current task and keep the five workers available |
+| `/mesh stop` | Close the workers and return to the ordinary prompt |
 | `/new` | Start a fresh conversation |
 | `/help` | Show all commands |
 | `exit` | Quit |
 
 For a task without interactive prompts: `vybrid run "Fix the failing build"`.
+
+### Work with a mesh
+
+Start Vybrid inside a trusted Git checkout with a Cargo workspace. Use a Linux desktop with Rust Analyzer and a terminal that opens separate windows. Vybrid uses Foot on Wayland when installed at `/usr/bin/foot`, otherwise it tries `xdg-terminal-exec`. A custom launcher can be set with `VYBRID_MESH_TERMINAL`. Supply an absolute executable path that launches the given argument vector in a new window, preserving its working directory and environment.
+
+```text
+/mesh Add a --json option and cover it with tests.
+/dashboard
+```
+
+Primary stays in your terminal. Each of the five windows starts in the same directory with its own conversation. All five participate in UT mode and share one Rust Analyzer. Primary assigns work, enforces file ownership and coordinates one set of checks and a fresh review of the combined change. The tools use paths relative to the Cargo workspace. Run this only in projects you trust, since Cargo and Rust Analyzer can execute project code.
+
+Use **↑/↓** and **Enter** to inspect a worker. Press **g** to guide it, **p** to pause or resume, **r** to retry, **a** to reassign blocked work, or **l** to reconnect Rust Analyzer. **c** cancels the task and **s** stops the mesh. **q** or **Esc** returns to the prompt while work continues.
+
+- Repeating `/mesh` shows status. Plain text starts the next task when idle and gives guidance during a task. Use `/mesh retry` to retry missing or blocked workers.
+- Choose Groq, OpenRouter or LM Studio in `/menu`. Each task keeps that exact model through planning, repairs and verification. Menu changes apply to the next task. Request concurrency defaults to five for cloud providers and one for LM Studio. Set `VYBRID_MESH_CONCURRENCY` to a value from 1 to 5 to tune it. Multiple agents can use more tokens.
+- Primary protects pre-existing edits. Review the file before granting access with `/mesh allow <relative-path>` and retrying the blocked assignment. Cancel and stop leave applied edits in place. Review the diff and the task report under `~/.vybrid/evidence/mesh-*/`. Mesh never stages, commits or pushes changes.
 
 ## Update
 

@@ -9,7 +9,18 @@
 use std::fmt::Arguments;
 use std::io::Write;
 
+tokio::task_local! {
+    pub static QUIET: ();
+}
+
+pub fn quiet() -> bool {
+    QUIET.try_with(|_| ()).is_ok()
+}
+
 fn write(mut stream: impl Write, text: Arguments<'_>, newline: bool) {
+    if quiet() {
+        return;
+    }
     let written = stream.write_fmt(text);
     if newline && written.is_ok() {
         let _ = stream.write_all(b"\n");
