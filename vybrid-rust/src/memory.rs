@@ -654,7 +654,7 @@ fn cap_chars(input: &str, max_chars: usize) -> String {
     format!("{}…", input.chars().take(keep).collect::<String>())
 }
 
-fn project_key(root: &Path) -> String {
+pub(crate) fn project_key(root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     root.display().to_string().hash(&mut hasher);
     format!("{:016x}", hasher.finish())

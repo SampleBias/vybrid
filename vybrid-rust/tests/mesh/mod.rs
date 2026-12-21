@@ -211,6 +211,36 @@ fn mesh_runs_five_isolated_turns_and_repairs_one_owner_before_a_fresh_review() {
     assert_eq!(review.len(), 2);
     assert!(!user_text(&review[0]).contains("source-handoff"));
     let calls = provider.requests(Agent::Implementer);
+    let payload = |req: &Value| req["messages"].to_string().len() + req["tools"].to_string().len();
+    let core: Vec<_> = calls
+        .iter()
+        .filter(|req| !user_text(req).starts_with("MESH SUPPORT"))
+        .collect();
+    assert_eq!(
+        calls.len() - core.len(),
+        1,
+        "one advisory review across both cycles"
+    );
+    for request in &core {
+        let text = user_text(request);
+        assert_eq!(
+            text.matches("Add clamp_percent with tests and notes.")
+                .count(),
+            1
+        );
+        if text.starts_with("MESH ASSIGNMENT") {
+            assert!(!text.contains("[Vybrid lifecycle:"));
+        }
+    }
+    eprintln!(
+        "Core requests {} bytes {}, total implementer {} bytes {}, reviewer {} bytes {}",
+        core.len(),
+        core.into_iter().map(payload).sum::<usize>(),
+        calls.len(),
+        calls.iter().map(payload).sum::<usize>(),
+        review.len(),
+        review.iter().map(payload).sum::<usize>()
+    );
     assert!(calls
         .iter()
         .chain(review.iter())
@@ -281,6 +311,203 @@ fn simple_response(agent: Agent, request: &Value) -> Option<Reply> {
     } else {
         Reply::Text("READY I checked the scoped files.")
     })
+}
+
+fn broken_project() -> Sandbox {
+    let sandbox = Sandbox::with_crate(false);
+    fs::write(sandbox.project.join("src/lib.rs"), "pub mod game;\n").unwrap();
+    fs::write(
+        sandbox.project.join("src/main.rs"),
+        "fn main() {\n    fixture::greet();\n}\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&sandbox.project)
+        .status()
+        .unwrap()
+        .success());
+    sandbox
+}
+
+fn baseline_plan(path: &str) -> Reply {
+    Reply::Text(
+        json!({"assignments":[{
+            "id":1, "title":"Unblock compilation", "instructions":format!("Fix {path}"),
+            "files":[path], "depends_on":[], "evidence":"changed path", "done_when":"builds"
+        }]})
+        .to_string()
+        .leak(),
+    )
+}
+
+#[test]
+fn missing_module_and_hidden_entry_point_error_are_fixed_before_fanout() {
+    let sandbox = broken_project();
+    assert!(Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&sandbox.project)
+        .status()
+        .unwrap()
+        .success());
+    let provider = Provider::scripted(|agent, request| {
+        let text = user_text(request);
+        if text.starts_with("MESH DELEGATION") && text.contains("BASELINE REPAIR") {
+            return Some(baseline_plan(if text.contains("E0583") {
+                "src/game.rs"
+            } else {
+                "src/main.rs"
+            }));
+        }
+        if text.starts_with("MESH ASSIGNMENT 1") && text.contains("Fix src/game.rs") {
+            return Some(match count_calls(request) {
+                0 => Reply::Tool(
+                    "create_file",
+                    json!({"path":"src/game.rs","content":"pub struct Game;\n"}),
+                ),
+                1 => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/game.rs","original_snippet":"pub struct Game;","new_snippet":"#[derive(Default)]\npub struct Game;"}),
+                ),
+                _ => Reply::Text("READY Created Game with Default."),
+            });
+        }
+        if text.starts_with("MESH ASSIGNMENT 1") && text.contains("Fix src/main.rs") {
+            return Some(match count_calls(request) {
+                0 => Reply::Tool("read_file", json!({"file_path":"src/main.rs"})),
+                1 => Reply::Tool("read_file", json!({"file_path":"src/game.rs"})),
+                2 => Reply::Tool("list_project_files", json!({})),
+                3 => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/main.rs","original_snippet":"fixture::greet();","new_snippet":"let _game = fixture::game::Game;"}),
+                ),
+                _ => Reply::Text("READY Wired game to main."),
+            });
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Wire up the game and document it.");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    primary.finish();
+    let checks = report["checkpoints"].as_array().unwrap();
+    assert_eq!(
+        report["phase"], "READY_FOR_HUMAN_TESTING",
+        "{} {checks:?}",
+        report["result"]
+    );
+    assert!(checks[0]["failure"].to_string().contains("E0583"));
+    assert!(checks[1]["failure"].to_string().contains("E0425"));
+    assert_eq!(checks[2]["status"], "check pass, fmt pass");
+    assert_eq!(report["repairs"], 0);
+    let calls = provider.requests(Agent::Implementer);
+    assert!(calls
+        .iter()
+        .any(|r| user_text(r).contains("Three tool rounds without a write")));
+    let plan = calls
+        .iter()
+        .position(|r| {
+            user_text(r).starts_with("MESH DELEGATION") && !user_text(r).contains("BASELINE REPAIR")
+        })
+        .unwrap();
+    assert!(calls[..plan].iter().all(|r| {
+        let text = user_text(r);
+        text.starts_with("MESH DELEGATION") || text.starts_with("MESH ASSIGNMENT 1")
+    }));
+    assert!(user_text(&calls[plan]).contains("Wired game to main"));
+    assert!(calls[plan..]
+        .iter()
+        .all(|r| !user_text(r).contains("E0583")));
+    assert_eq!(provider.requests(Agent::Verifier).len(), 1);
+    assert!(fs::read_to_string(sandbox.project.join("src/game.rs"))
+        .unwrap()
+        .contains("derive(Default)"));
+    assert!(!sandbox.project.join(".git/index").exists());
+}
+
+#[test]
+fn prose_only_baseline_repair_stops_without_rechecking_or_dispatching_others() {
+    let sandbox = broken_project();
+    let provider = Provider::start(
+        vec![
+            baseline_plan("src/game.rs"),
+            Reply::Text("READY I analyzed the game."),
+        ],
+        vec![],
+    );
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Build the game.");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    primary.finish();
+    assert_eq!(report["phase"], "BLOCKED");
+    assert!(report["result"]
+        .to_string()
+        .contains("No baseline edit applied"));
+    assert_eq!(report["checkpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(provider.requests(Agent::Implementer).len(), 2);
+    assert!(provider.requests(Agent::Verifier).is_empty());
+    assert!(!sandbox.project.join("Cargo.lock").exists());
+}
+
+#[test]
+fn failed_handoff_routes_one_repair_before_releasing_the_dependent() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(|agent, request| {
+        let text = user_text(request);
+        if text.starts_with("MESH DELEGATION") && text.contains("Original assignments:") {
+            return Some(Reply::Text(
+                r#"{"repairs":[{"id":1,"instructions":"Replace missing with max"}]}"#,
+            ));
+        }
+        if text.starts_with("MESH ASSIGNMENT 1") {
+            return Some(match count_calls(request) {
+                0 => Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+                1 if text.contains("Replace missing") => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/lib.rs","original_snippet":"a.missing(b)","new_snippet":"b.max(a)"}),
+                ),
+                1 => Reply::Tool(
+                    "edit_file",
+                    json!({"path":"src/lib.rs","original_snippet":"a.max(b)","new_snippet":"a.missing(b)"}),
+                ),
+                _ if text.contains("Replace missing") => Reply::Text("READY Repaired method."),
+                _ => Reply::Text("READY Method changed."),
+            });
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Update the method and notes.");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    primary.finish();
+    assert_eq!(
+        report["phase"], "READY_FOR_HUMAN_TESTING",
+        "{}",
+        report["result"]
+    );
+    let checks = &report["checkpoints"];
+    assert!(
+        checks[1]["failure"].to_string().contains("E0599"),
+        "{checks}"
+    );
+    assert_eq!(checks[2]["status"], "check pass, fmt pass");
+    let calls = provider.requests(Agent::Implementer);
+    let attempts = |prefix: &str| {
+        calls
+            .iter()
+            .map(user_text)
+            .filter(|s| s.starts_with(prefix))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(attempts("MESH ASSIGNMENT 2").len(), 2);
+    let dependent = attempts("MESH ASSIGNMENT 5");
+    assert_eq!(dependent.len(), 1);
+    assert!(dependent[0].contains("Repaired method"));
+    assert_eq!(attempts("MESH INTEGRATION").len(), 1);
+    assert_eq!(provider.requests(Agent::Verifier).len(), 1);
 }
 
 #[test]
@@ -753,9 +980,11 @@ fn an_unavailable_analyzer_blocks_dependent_work_even_if_the_worker_claims_ready
     });
     let mut primary = Primary::start(&sandbox, &provider);
     primary.enter("/mesh Review symbols");
+    // Assignment 5 depends only on 1. An unrelated blocked worker must not stall it.
     primary.wait(|p| {
-        p.report()
-            .is_some_and(|r| r["workers"][2]["status"] == "Blocked")
+        p.report().is_some_and(|r| {
+            r["workers"][2]["status"] == "Blocked" && r["workers"][4]["status"] == "Ready"
+        })
     });
     let report = primary.report().unwrap();
     assert!(report["workers"][2]["handoff"]
@@ -1089,12 +1318,13 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
 
 #[test]
 fn capped_workers_retain_drafts_without_replaying_the_assignment() {
+    let draft: &str = format!("Draft for a small edit {} end of draft", "λ".repeat(6000)).leak();
     for length in [true, false] {
         let sandbox = Sandbox::with_crate(true);
         let provider = Provider::scripted(move |agent, request| {
             if user_text(request).contains("MESH ASSIGNMENT 1") {
                 return Some(if length {
-                    Reply::Length("Draft for a small edit")
+                    Reply::Length(draft)
                 } else {
                     Reply::Tool("read_file", json!({"file_path":"src/lib.rs"}))
                 });
@@ -1124,7 +1354,9 @@ fn capped_workers_retain_drafts_without_replaying_the_assignment() {
                 .any(|m| m["role"] == "assistant"
                     && m["content"]
                         .as_str()
-                        .is_some_and(|s| s.contains("Draft for a small edit"))
+                        .is_some_and(|s| s.contains("Draft for a small edit")
+                            && s.ends_with("end of draft")
+                            && s.len() < 2200)
                     && m["tool_calls"].is_null()));
             assert!(worker["handoff"]
                 .to_string()
@@ -1190,18 +1422,18 @@ fn operational_blocker_and_integration_gap_are_repaired_without_operator_input()
             .collect::<String>()
     );
     let calls = provider.requests(Agent::Implementer);
-    for slot in 2..=5 {
-        let review = calls
-            .iter()
-            .find(|r| user_text(r).starts_with(&format!("MESH SUPPORT {slot}")))
-            .unwrap();
-        let tools = review["tools"].to_string();
-        assert!(
-            tools.contains("run_targeted_test")
-                && !tools.contains("edit_file")
-                && !tools.contains("create_file")
-        );
-    }
+    let reviews: Vec<_> = calls
+        .iter()
+        .filter(|r| user_text(r).starts_with("MESH SUPPORT"))
+        .collect();
+    assert_eq!(reviews.len(), 1);
+    assert!(user_text(reviews[0]).starts_with("MESH SUPPORT 5"));
+    let tools = tool_names(reviews[0]);
+    assert!(
+        tools.contains(&"run_targeted_test")
+            && !tools.contains(&"edit_file")
+            && !tools.contains(&"create_file")
+    );
     assert_eq!(provider.requests(Agent::Verifier).len(), 1);
     primary.finish();
 }

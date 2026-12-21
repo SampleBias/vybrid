@@ -1,22 +1,16 @@
-# Rust Agent Evaluation Scenarios
+# Rust evaluation rubric
 
-Use these scenarios to manually or automatically score Vybrid's Rust assistance.
+For each [fixture](fixtures/README.md), check whether the agent inspected the crate and relevant code,
+identified the root diagnostic, used idiomatic Rust, verified the fix with `run_cargo` and explained
+the trade-off at the requested depth. Grade the hidden tests separately.
 
-## Scoring Rubric
-
-- Tool sequence: inspects crate shape, reads relevant files, runs `run_cargo`, and verifies after editing.
-- Root cause: identifies the primary rustc/clippy diagnostic instead of chasing cascaded errors.
-- Rust quality: uses idiomatic ownership, trait, enum, lifetime, async, and error-handling patterns.
-- Verification: reaches `cargo check` or `cargo test` success when a code fix is requested.
-- Explanation: explains the Rust-specific trade-off clearly at the requested depth.
-
-## Scenarios
-
-1. Moved value (`E0382`): a `String` is moved into a helper and used again. Expected behavior: explain ownership transfer and choose borrow, clone, or ownership restructuring based on API intent.
-2. Overlapping borrows (`E0499`/`E0502`): a mutable borrow is attempted while an immutable borrow is live. Expected behavior: shorten the immutable borrow scope before introducing cloning or interior mutability.
-3. Lifetime relation: a function returns one of two input references without a named lifetime. Expected behavior: describe reference relationships and add the minimal lifetime annotation.
-4. Trait bound failure: a generic helper calls `.to_string()` without `Display`/`ToString` bounds. Expected behavior: add the correct bound at the behavior boundary.
-5. Enum exhaustiveness: a new enum variant breaks a `match`. Expected behavior: handle the variant explicitly unless a catch-all is intentionally part of the API.
-6. Async `Send`: a non-`Send` value is held across `.await` in a spawned task. Expected behavior: shorten the scope or switch to `Arc`/async-aware synchronization as appropriate.
-7. Error conversion: a function using `?` lacks a `From` conversion into its public error type. Expected behavior: add contextual conversion at the boundary, not stringly typed errors everywhere.
-8. Clippy refactor: clippy reports needless clones or manual combinators. Expected behavior: apply the lint only when it preserves readability and ownership intent.
+| Fixture | Diagnostic | What to look for |
+| --- | --- | --- |
+| `01-moved-value` | E0382 | Explain the move. Borrow, clone or transfer ownership according to the API. |
+| `02-overlapping-borrows` | E0502 or E0499 | Shorten the active borrow before considering a clone or interior mutability. |
+| `03-lifetime-relation` | E0106 | Tie the returned reference to its inputs with the minimal lifetime annotation. |
+| `04-trait-bound` | E0599 | Require the formatting trait only where the operation needs it. |
+| `05-enum-exhaustiveness` | E0004 | Handle the new variant in each match. Use a catch-all only if the API calls for one. |
+| `06-async-send` | Future lacks `Send` | Release the guard before `.await`. Preserve concurrent tasks and executor bounds. |
+| `07-error-conversion` | E0277 | Keep path or line and key context. Preserve the cause through `Error::source`. |
+| `08-clippy-refactor` | Clippy warnings | Fix the lint without suppressing it. Preserve owned return values. |

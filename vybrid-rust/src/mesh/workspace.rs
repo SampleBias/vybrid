@@ -30,11 +30,36 @@ fn advertised(write: bool) -> Vec<Tool> {
         .cloned()
         .collect();
     for tool in &mut tools {
+        // Send one spelling per argument. Keep accepting older aliases in the broker.
+        let schema = &mut tool.function.parameters;
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("description");
+        }
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            for value in properties.values_mut().filter_map(Value::as_object_mut) {
+                value.remove("description");
+            }
+            let aliases: &[&str] = match tool.function.name.as_str() {
+                "edit_file" => &["file_path", "old_string", "new_string"],
+                "create_file" => &["file_path"],
+                "rust_lsp_query" => &["path"],
+                _ => &[],
+            };
+            for &alias in aliases {
+                properties.remove(alias);
+            }
+        }
         let description = match tool.function.name.as_str() {
-            "create_file" => "Create a NEW file at an assigned relative path. Never overwrites.",
+            "read_file" => "Read a relative path. Lines start at 1. Continue with start_byte=next_byte.",
+            "read_multiple_files" => "Read up to 8 relative paths. Continue partial files with read_file.",
+            "rust_lsp_query" => "Rust Analyzer. Supply file_path except for status or global diagnostics. Positions are zero-based UTF-16.",
+            "create_file" => {
+                schema["required"] = json!(["path","content"]);
+                "Create a new assigned file. Start with a small working scaffold."
+            }
             "edit_file" => {
-                tool.function.description.push_str(" Read the assigned relative path before every edit. Use small complete replacements.");
-                continue;
+                schema["required"] = json!(["path","original_snippet","new_snippet"]);
+                "Replace exact text. Read existing files once. Your last successful write is fresh. Use nearby context for duplicates or dry_run to preview."
             }
             "run_cargo" => {
                 tool.function.name = "run_targeted_test".into();
@@ -46,7 +71,7 @@ fn advertised(write: bool) -> Vec<Tool> {
                         "test_target":{"type":"string","description":"Exact integration test target, e.g. cli for tests/cli.rs"}
                     }
                 });
-                r#"Run a unit test by filter or a named integration test. Supply {"filter":"module::case"} or {"test_target":"cli"}. Optionally include package. No flags or paths. Primary runs the full gates."#
+                "Run one filtered unit test or a named integration target. No flags or paths."
             }
             _ => continue,
         };
@@ -473,7 +498,7 @@ fn excerpt(text: &str, args: &Value) -> Result<String> {
     };
     let rest = text.get(start..).context("invalid UTF-8 byte offset")?;
     let count = args["line_count"].as_u64().unwrap_or(u64::MAX) as usize;
-    let bytes = args["max_bytes"].as_u64().unwrap_or(32768).clamp(1, 65536) as usize;
+    let bytes = args["max_bytes"].as_u64().unwrap_or(8192).clamp(1, 65536) as usize;
     let len = rest
         .split_inclusive('\n')
         .take(count)
@@ -545,6 +570,49 @@ fn prepare(args: &Value, path: &str, version: &Version) -> Result<(String, Strin
 }
 
 impl Task {
+    /// Reuse the workspace's incremental build when its lockfile is current.
+    /// A new or stale lockfile may only be written in a private preview.
+    pub(super) async fn preview_check(
+        &self,
+        store: &output::ToolOutputStore,
+    ) -> Result<Option<String>> {
+        use crate::tools::cargo::{run_cargo_report, DiagnosticFormat};
+        let root = self.root();
+        if root.join("Cargo.lock").try_exists()? {
+            let (detail, status) = run_cargo_report(
+                "check",
+                false,
+                None,
+                None,
+                &[
+                    "--workspace".into(),
+                    "--all-targets".into(),
+                    "--locked".into(),
+                ],
+                Some(&root.to_string_lossy()),
+                DiagnosticFormat::Json,
+                store,
+            )
+            .await?;
+            if status.success() {
+                return Ok(None);
+            }
+            if !detail.contains("--locked") {
+                return Ok(Some(detail));
+            }
+        }
+        self.ctrl.check()?;
+        let (_dir, cwd, _) = self.test_checkout().await?;
+        let gates = lifecycle::run_gates(&cwd, &[lifecycle::Gate::Check], store).await;
+        let check = &gates[0];
+        ensure!(
+            check.status != lifecycle::GateStatus::Blocked,
+            "{}",
+            check.detail
+        );
+        Ok((check.status == lifecycle::GateStatus::Fail).then(|| check.detail.clone()))
+    }
+
     // Reviewers test an immutable Git snapshot in a private directory. Cargo
     // may generate a lock file or run build scripts while the writers progress.
     async fn test_checkout(&self) -> Result<(tempfile::TempDir, std::path::PathBuf, String)> {
@@ -862,10 +930,15 @@ impl Task {
             before.changed_paths(&after).await? == [absolute.clone()],
             "could not attribute change to {path} alone. Check for external edits or ignored files"
         );
+        let applied = read_version(&roots.cargo, path).await?;
         ensure!(
-            read_version(&roots.cargo, path).await?.text == intended,
+            applied.text == intended,
             "a concurrent edit changed the contents of {path}"
         );
+        // This readback is already checked against the exact text the worker sent.
+        // Only this assignment may reuse it. apply() still compares inode and bytes.
+        worker.reads.insert(path.to_owned(), applied);
+        self.record_applied(&after);
         state.expected = Some(after);
         self.ctrl
             .board

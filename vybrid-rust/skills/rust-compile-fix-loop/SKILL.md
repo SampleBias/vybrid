@@ -1,25 +1,15 @@
 ---
 name: rust-compile-fix-loop
-description: Run a disciplined Rust compile-fix loop with cargo check, structured diagnostics, and minimal verified edits. Use when fixing compiler errors or iterating on Rust builds.
+description: Fix Rust compiler errors with structured Cargo diagnostics and verify each change.
 ---
 
-# Rust Compile / Fix Loop
+# Rust compile and fix loop
 
-Use this workflow when the user wants compiler errors fixed or a Rust crate brought to a clean build.
-
-## Steps
-
-1. Inspect project shape with `rust_project_snapshot` and `cargo_metadata` if the layout is unfamiliar.
-2. Run `run_cargo` with `subcommand: "check"` and `diagnostic_format: "json"` for structured rustc output.
-3. Read the primary error spans with `read_file` on the cited files/lines before editing.
-4. Fix the **first/root** compiler error with the smallest `edit_file` change that addresses the cause.
-5. Re-run `cargo check` (JSON diagnostics) after each batch of fixes.
-6. When check is clean, run `cargo test` or `cargo clippy` if appropriate for the task.
-7. Use `explain_rust_diagnostic` when an error code or Rust concept needs clarification.
-
-## Rules
-
-- Prefer `run_cargo` over raw shell for Cargo invocations.
-- Do not rewrite unrelated modules while fixing a localized error.
-- Preserve existing conventions in the crate (error types, module layout, async patterns).
-- Report what changed and which commands verified the fix.
+1. Run `run_cargo` with `subcommand: "check"` and `diagnostic_format: "json"`.
+   If the workspace is unfamiliar, use `rust_project_snapshot` to identify the target.
+2. Find the first error that explains the others. Use `explain_rust_diagnostic` if needed.
+3. Read the cited lines and nearby definitions with `read_file`.
+4. Apply the smallest `edit_file` change that preserves the API and project conventions.
+   Recheck after each fix and follow any newly exposed errors.
+5. Once compilation passes, run the relevant tests or Clippy through `run_cargo`.
+   Report the change, verification results and any remaining blocker.

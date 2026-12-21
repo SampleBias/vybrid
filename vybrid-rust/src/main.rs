@@ -1127,7 +1127,11 @@ fn retain_mesh_draft(
     if !content.is_empty() || !calls.is_empty() {
         conversation.add_assistant_message(Message {
             role: "assistant".into(),
-            content: Some(draft),
+            content: Some(crate::tools::output::truncate_utf8_middle(
+                &draft,
+                2048,
+                "unsent draft",
+            )),
             tool_calls: None,
             tool_call_id: None,
         });
@@ -1550,7 +1554,10 @@ async fn process_ai_response(
             if finish_reason.as_deref() == Some("length") {
                 if let Some(count) = mesh::record_truncation() {
                     retain_mesh_draft(conversation, &final_content, &tool_calls, count)?;
-                    conversation.add_user_message("[Vybrid] The incomplete draft above did not run. Use a small complete edit of at most 80 lines now. Do not regenerate a whole file. Re-read current contents between edits.");
+                    conversation.add_user_message("[Vybrid] No tools ran. Continue from the last successful step. Send one complete small tool call (under 40 lines) or a concise handoff.");
+                    if attempt < MAX_STREAM_ATTEMPTS {
+                        continue 'stream;
+                    }
                 }
             }
             if attempt < MAX_STREAM_ATTEMPTS {
@@ -1714,6 +1721,12 @@ async fn process_ai_response(
             if let Some(memory) = tool_runtime.memory.as_ref() {
                 record_latest_memory_message(memory, conversation);
             }
+        }
+
+        // Intervene once while a writer still has budget for a working change.
+        #[cfg(unix)]
+        if !turn.edited && depth == 2 && mesh::is_writer() {
+            conversation.add_user_message("[Vybrid] Three tool rounds without a write. Use the evidence above to make the smallest safe edit now, or identify the specific blocker.");
         }
 
         // Get follow-up response (next round shows its own spinner)

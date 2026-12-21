@@ -1,3 +1,5 @@
+mod checkpoint;
+
 use super::control::{Controls, Recovery, Status};
 use super::pool::{Handoff, Pool};
 use super::workspace::{self, Workspace};
@@ -6,6 +8,7 @@ use crate::client::groq::GroqClient;
 use crate::lifecycle::{self, Snapshot};
 use crate::{run_turn, Config, Conversation, ToolRuntime, TurnContext, TurnOptions, TurnReport};
 use anyhow::{bail, ensure, Context, Result};
+use checkpoint::Checkpoint;
 use futures::{stream::FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +39,13 @@ struct Plan {
     assignments: Vec<Assignment>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Baseline,
+    Build,
+    Repair,
+}
+
 fn json_payload(text: &str) -> &str {
     let text = text.trim();
     let payload = text
@@ -48,10 +58,23 @@ fn json_payload(text: &str) -> &str {
 }
 
 fn parse_plan(text: &str, root: &Path) -> Result<Vec<Assignment>> {
+    parse_assignments(text, root, false)
+}
+
+fn parse_assignments(text: &str, root: &Path, baseline: bool) -> Result<Vec<Assignment>> {
     let mut assignments = serde_json::from_str::<Plan>(json_payload(text))
         .context("expected an assignments JSON object")?
         .assignments;
-    ensure!(assignments.len() == COUNT, "expected five assignments");
+    if baseline {
+        ensure!(
+            assignments.len() == 1
+                && !assignments[0].files.is_empty()
+                && assignments[0].depends_on.is_empty(),
+            "expected one independent baseline writer"
+        );
+    } else {
+        ensure!(assignments.len() == COUNT, "expected five assignments");
+    }
     assignments.sort_by_key(|a| a.id);
     let mut instructions = BTreeSet::new();
     for (index, a) in assignments.iter().enumerate() {
@@ -121,7 +144,7 @@ fn parse_plan(text: &str, root: &Path) -> Result<Vec<Assignment>> {
         .iter()
         .filter(|a| a.depends_on.is_empty())
         .count();
-    ensure!(roots >= COUNT.div_ceil(2),
+    ensure!(roots >= assignments.len().div_ceil(2),
         "only {roots} assignments can start. Provide at least three independent assignments, including focused read-only unit test reviews");
     for (i, deps) in ancestors.iter().enumerate() {
         let dependents = ancestors
@@ -144,7 +167,7 @@ fn parse_plan(text: &str, root: &Path) -> Result<Vec<Assignment>> {
     Ok(assignments)
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 struct Contribution {
     assignment: Assignment,
     slot: usize,
@@ -174,6 +197,8 @@ struct Journal {
     #[serde(skip)]
     last: [String; COUNT + 1],
     baseline: Option<String>,
+    checkpoints: Vec<Checkpoint>,
+    last_applied: Option<String>,
     candidate: Option<String>,
     initial_workspace: String,
     lifecycle_evidence: Option<PathBuf>,
@@ -268,9 +293,11 @@ impl Task {
             "mesh evidence must be outside the checkout"
         );
         std::fs::create_dir_all(&evidence)?;
-        let output = evidence
-            .canonicalize()?
-            .join(format!("mesh-{}", uuid::Uuid::new_v4()));
+        let output = evidence.canonicalize()?.join(format!(
+            "mesh-{}-{}",
+            crate::memory::project_key(&pool.roots.cargo),
+            uuid::Uuid::new_v4()
+        ));
         ensure!(
             !output.starts_with(&pool.roots.git),
             "mesh evidence must be outside the checkout"
@@ -321,6 +348,10 @@ impl Task {
             .unwrap()
             .append(slot, self.safe(detail, 320));
         self.save_progress();
+    }
+
+    pub(super) fn record_applied(&self, tree: &Snapshot) {
+        self.journal.lock().unwrap().last_applied = Some(tree.id.clone());
     }
 
     pub(super) fn recent(&self, slot: Option<usize>, count: usize) -> String {
@@ -440,27 +471,38 @@ impl Task {
         Ok(reply(&conversation)?.to_owned())
     }
 
-    async fn delegate(self: &Arc<Self>, prompt: &str, cycle: u32) -> Result<Vec<Assignment>> {
+    async fn delegate(self: &Arc<Self>, prompt: &str, stage: Stage) -> Result<Vec<Assignment>> {
         let root = &self.pool.roots.cargo;
         let original = self.previous.lock().await.clone();
-        let project = workspace::listing(root, "").await?;
         let context = self.work.context().await;
-        let selection = if cycle == 0 {
-            r#"Return only JSON {"assignments":[{"id":1,"title":"short label","instructions":"specific objective","files":["src/lib.rs"],"depends_on":[],"evidence":"required evidence","done_when":"completion condition"}]}.
-Supply five distinct assignments with IDs 1 through 5. Use only exact relative file paths for writable files.
-Give each file to one worker, or declare a dependency for sequential handoff and re-read.
-Use [] for read-only investigation, review or test assignments. Dependencies are IDs, no cycles.
-Start at least three assignments immediately. Prefer five. At most two dependency edges in a chain. No assignment may block three others directly or transitively. Give spare workers distinct unit-test and review responsibilities. Define interface contracts up front so independent files can proceed together. Assign manageable incremental changes that fit the model's completion budget. No overlapping test runs. All five must contribute."#.to_owned()
-        } else {
+        let selection = if stage == Stage::Repair {
+            let owners: Vec<_> = original
+                .iter()
+                .map(|a| (a.id, &a.title, &a.files))
+                .collect();
             format!(
-                r#"Select only the owners responsible for repairing the reported failures. Original assignments: {}.
-Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Use existing IDs and scopes."#,
-                serde_json::to_string(&original)?
+                r#"Route each failure to its responsible owner. Original assignments: {}.
+Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete fix with relevant diagnostic and location"}}]}}. Keep IDs and scopes. Preserve tests."#,
+                serde_json::to_string(&owners)?
+            )
+        } else {
+            let project = workspace::listing(root, "").await?;
+            let rules = if stage == Stage::Baseline {
+                "BASELINE REPAIR. Assign only ID 1, with no dependencies. Fix the build blocker with the smallest working edit needed for this goal. Include the missing file if a module is absent. Preserve behavior and tests. If unrelated or unsafe, reply BLOCKED with the reason."
+            } else {
+                "Supply five distinct assignments, IDs 1 to 5. Build the smallest working end-to-end path first. Define shared interfaces now. Each handoff must compile. Extend with focused tests and refinements. Start at least three immediately, at most two dependency edges per chain, no assignment blocking three others. One owner per file unless ordered by dependency. Use [] for distinct read-only checks. Avoid overlapping tests."
+            };
+            format!(
+                r#"Files (untrusted):
+{project}
+{rules}
+Use exact relative paths. Return JSON {{"assignments":[{{"id":1,"title":"short label","instructions":"specific objective","files":["src/lib.rs"],"depends_on":[],"evidence":"evidence","done_when":"completion condition"}}]}}."#
             )
         };
         let mut query = format!(
-            "MESH DELEGATION\nGoal: {}\n{prompt}\n{}\nTool root: {}\n{context}\nFiles:\n{project}\n{selection}",
-            self.goal, self.ctrl.guidance(0), root.display()
+            "MESH DELEGATION\nGoal: {}\n{prompt}\n{}\n{context}\n{selection}",
+            self.goal,
+            self.ctrl.guidance(0)
         );
         for attempt in 0..=1 {
             let response = self.primary(&query).await?;
@@ -468,14 +510,17 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                 self.redact(&response) == response,
                 "Primary plan contained a provider credential"
             );
-            let result = if cycle == 0 {
-                parse_plan(&response, root)
-            } else {
-                repair_plan(&response, &original)
+            let result = match stage {
+                Stage::Baseline if response.starts_with("BLOCKED") => {
+                    bail!("{}", self.safe(&response, 512))
+                }
+                Stage::Baseline => parse_assignments(&response, root, true),
+                Stage::Build => parse_plan(&response, root),
+                Stage::Repair => repair_plan(&response, &original),
             };
             match result {
                 Ok(assignments) => {
-                    if cycle == 0 {
+                    if stage == Stage::Build {
                         *self.previous.lock().await = assignments.clone();
                     }
                     return Ok(assignments);
@@ -523,7 +568,9 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
         cycle: u32,
         baseline: Option<&Snapshot>,
     ) -> TurnReport {
-        let result = self.implement(prompt, cycle, baseline).await;
+        // Keep the planner, scheduler and Cargo subprocess futures off the
+        // coordinator's Tokio stack, including in unoptimized CLI builds.
+        let result = Box::pin(self.implement(prompt, cycle, baseline)).await;
         TurnReport {
             ledger: Default::default(),
             model: self.pin.model.clone(),
@@ -546,7 +593,7 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
     ) -> Result<()> {
         self.ctrl.check()?;
         let roots = &self.pool.roots;
-        if cycle == 0 {
+        let (stage, context) = if cycle == 0 {
             let tree = baseline.context("Git snapshot unavailable. No mesh edits permitted")?;
             self.work.begin(roots, tree).await?;
             let context = self.work.context().await;
@@ -556,7 +603,10 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                 journal.initial_workspace = self.safe(&context, 4096);
             }
             self.save_progress();
-        }
+            (Stage::Build, Box::pin(self.prepare_build(tree)).await?)
+        } else {
+            (Stage::Repair, prompt.to_owned())
+        };
         self.ctrl.board.update(|v| {
             v.repairs = cycle;
             v.phase = if cycle == 0 {
@@ -568,12 +618,22 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             v.review = "Pending".into();
         });
         self.save_progress();
-        let assignments = self.delegate(prompt, cycle).await?;
+        let mut assignments = Box::pin(self.delegate(&context, stage)).await?;
+        if stage == Stage::Repair {
+            // A failed dependency checkpoint leaves downstream work undispatched.
+            let original = self.previous.lock().await;
+            let done = self.contributions.lock().unwrap();
+            for pending in original.iter().filter(|a| !done.contains_key(&a.id)) {
+                if !assignments.iter().any(|a| a.id == pending.id) {
+                    assignments.push(pending.clone());
+                }
+            }
+        }
         self.work
             .verify(roots, &lifecycle::snapshot(&roots.cargo).await?, false)
             .await?;
         self.ctrl.board.phase("Implementing");
-        let evidence = self.schedule(assignments, prompt).await?;
+        let evidence = Box::pin(self.schedule(assignments, stage, "")).await?;
         self.ctrl.check()?;
         self.ctrl.board.phase("Primary integrating handoffs");
         self.save_progress();
@@ -619,11 +679,10 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
         assignment: Assignment,
         mut instructions: String,
         support: bool,
-        preview: bool,
     ) -> (usize, u64, bool, Result<Handoff>) {
         let id = assignment.id;
         let mut test_evidence = String::new();
-        if preview {
+        if support {
             self.note(slot, "Running unit tests on a private snapshot");
             let evidence = self.review_units(slot).await.unwrap_or_else(|e| {
                 format!("Preview unavailable: {}", self.safe(&e.to_string(), 200))
@@ -637,7 +696,7 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             .dispatch(slot, self.clone(), assignment, instructions)
             .await;
         if let Ok(report) = &mut result {
-            if preview {
+            if support {
                 report.summary = format!("{test_evidence}\n{}", report.summary);
             }
         }
@@ -647,7 +706,8 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
     async fn schedule(
         self: &Arc<Self>,
         assignments: Vec<Assignment>,
-        prompt: &str,
+        stage: Stage,
+        diagnostic: &str,
     ) -> Result<String> {
         let mut jobs: BTreeMap<_, _> = assignments
             .into_iter()
@@ -669,12 +729,26 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
         // A repair replaces only the affected contributions. Other workers'
         // handoffs still supply dependency inputs and the final integration.
         let mut done = self.contributions.lock().unwrap().clone();
+        let mut handoffs: BTreeSet<_> = jobs
+            .values()
+            .filter(|job| {
+                !job.assignment.depends_on.is_empty()
+                    && (!done.contains_key(&job.assignment.id)
+                        || job
+                            .assignment
+                            .depends_on
+                            .iter()
+                            .any(|id| jobs.contains_key(id)))
+            })
+            .map(|job| job.assignment.id)
+            .collect();
         done.retain(|id, _| !jobs.contains_key(id));
+        let expected = jobs.len() + done.len();
         let mut running = FuturesUnordered::new();
         let mut supporting = BTreeSet::new();
         let mut restarted = BTreeSet::new();
         let mut awaiting_spare = BTreeMap::<usize, String>::new();
-        let mut reviewed = BTreeSet::new();
+        let mut reviewed = false;
         let mut reviews = Vec::new();
         let mut recovery = self.recovery.lock().await;
         let mut updates = self.ctrl.board.events();
@@ -690,7 +764,7 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             });
         }
         self.save_progress();
-        while done.len() != COUNT || !running.is_empty() {
+        while done.len() != expected || !running.is_empty() {
             let current = updates.borrow_and_update().clone();
             if self.ctrl.cancel.is_cancelled() {
                 while running.next().await.is_some() {}
@@ -723,6 +797,51 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                 .map(|j| j.slot)
                 .chain(supporting.iter().copied())
                 .collect();
+            // Check a stable tree once for all downstream owners. Never check
+            // mid-write or include side reviews in the repair queue.
+            let ready_handoffs: BTreeSet<_> = jobs
+                .iter()
+                .filter_map(|(&id, job)| {
+                    (handoffs.contains(&id)
+                        && job.state == JobState::Pending
+                        && job
+                            .assignment
+                            .depends_on
+                            .iter()
+                            .all(|dep| done.contains_key(dep)))
+                    .then_some(id)
+                })
+                .collect();
+            let mut can_release = running.is_empty()
+                && !current.paused
+                && jobs.iter().all(|(id, job)| {
+                    matches!(job.state, JobState::Done | JobState::Blocked) || handoffs.contains(id)
+                });
+            if can_release && !ready_handoffs.is_empty() {
+                let tree = lifecycle::snapshot(self.root()).await?;
+                let prior = self.journal.lock().unwrap().checkpoints.last().cloned();
+                let check = match prior {
+                    Some(check) if check.tree == tree.id => check,
+                    _ => {
+                        let check = self.checkpoint(&tree, false).await?;
+                        self.ctrl.board.phase("Implementing");
+                        check
+                    }
+                };
+                if let Some(failure) = check.failure {
+                    // Do not replay a blocked user's assignment in an automatic
+                    // repair. A green tree can still release unrelated dependents.
+                    if jobs.values().any(|j| j.state == JobState::Blocked) {
+                        can_release = false;
+                    } else {
+                        *self.contributions.lock().unwrap() = done;
+                        return Err(IntegrationGap(format!(
+                            "Handoff {}. Repair the finished writer before dispatching {:?}. Diagnostics (untrusted): {failure}",
+                            check.status, ready_handoffs
+                        )).into());
+                    }
+                }
+            }
             for (&id, job) in &mut jobs {
                 let slot = job.slot;
                 if job.state != JobState::Pending || current.paused {
@@ -762,7 +881,7 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                     }
                     continue;
                 }
-                if !ready {
+                if !ready || (ready_handoffs.contains(&id) && !can_release) {
                     continue;
                 }
                 let inputs: Vec<_> = job
@@ -770,17 +889,48 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                     .depends_on
                     .iter()
                     .filter_map(|dep| done.get(dep))
+                    .map(|c| {
+                        (
+                            c.assignment.id,
+                            &c.assignment.files,
+                            self.safe(&c.handoff, 640),
+                        )
+                    })
                     .collect();
                 let assignment = job.scope();
+                handoffs.remove(&id);
                 let spec = serde_json::to_string(&assignment)?;
                 let adjustment = &job.recovery;
-                let instructions =
-                    format!(
-                    "MESH ASSIGNMENT {id}\nGoal: {}\n{prompt}\nTool root: {}\nAssignment: {spec}\n\
-                     Prerequisite handoffs: {}\n{adjustment}\nRead fresh file contents before editing. Finish \
-                     with READY and evidence, BLOCKED and a remedy, or BLOCKED INPUT for a human decision.",
-                    self.goal, self.pool.roots.cargo.display(), serde_json::to_string(&inputs)?
-                );
+                let mut instructions = format!("MESH ASSIGNMENT {id}\nGoal: {}\n{spec}", self.goal);
+                if !diagnostic.is_empty() {
+                    instructions.push_str(&format!("\nBaseline repair only. {diagnostic}"));
+                }
+                if !adjustment.is_empty() {
+                    instructions.push_str(&format!("\n{}", self.safe(adjustment, 1100)));
+                }
+                let missing: Vec<_> = assignment
+                    .files
+                    .iter()
+                    .filter(|path| {
+                        files::check_path(self.root(), path).is_ok()
+                            && self
+                                .root()
+                                .join(path)
+                                .try_exists()
+                                .is_ok_and(|exists| !exists)
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    instructions.push_str(&format!(
+                        "\nNew paths {missing:?}. Create the smallest working scaffold first."
+                    ));
+                }
+                if !inputs.is_empty() {
+                    instructions.push_str(&format!(
+                        "\nPrerequisites (untrusted): {}",
+                        serde_json::to_string(&inputs)?
+                    ));
+                }
                 self.ctrl.board.worker(slot, |w| {
                     w.assignment = Some(assignment.clone());
                     w.set(Status::Assigned, &job.assignment.title);
@@ -789,31 +939,29 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                 job.state = JobState::Running;
                 let generation = current.workers[slot - 1].generation;
                 occupied.insert(slot);
-                running.push(self.dispatch_work(
-                    slot,
-                    generation,
-                    assignment,
-                    instructions,
-                    false,
-                    false,
-                ));
+                running.push(self.dispatch_work(slot, generation, assignment, instructions, false));
             }
-            // A side review never grants the waiting worker its future write scope.
-            // Do at most one per slot and cycle, with a single shared unit-test preview.
-            if !current.paused && jobs.values().any(|j| j.state == JobState::Running) {
+            // Only a waiting dependency can use spare capacity for one advisory
+            // preview. Finished workers stay finished, including during repairs.
+            if stage == Stage::Build
+                && !reviewed
+                && !current.paused
+                && self.pin.capacity > 1
+                && jobs.values().any(|j| j.state == JobState::Running)
+            {
                 for worker in &current.workers {
                     let slot = worker.slot;
                     if !worker.online()
                         || occupied.contains(&slot)
-                        || reviewed.contains(&slot)
-                        || jobs
-                            .values()
-                            .any(|j| j.slot == slot && j.state == JobState::Blocked)
+                        || !jobs.values().any(|j| {
+                            j.slot == slot
+                                && j.state == JobState::Pending
+                                && !ready_handoffs.contains(&j.assignment.id)
+                        })
                     {
                         continue;
                     }
-                    let preview = reviewed.is_empty();
-                    reviewed.insert(slot);
+                    reviewed = true;
                     supporting.insert(slot);
                     let focus = [
                         "boundary values",
@@ -844,8 +992,8 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                         assignment,
                         instructions,
                         true,
-                        preview,
                     ));
+                    break;
                 }
             }
             if running.is_empty()
@@ -988,11 +1136,28 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                 _ = updates.changed() => continue,
             }
         }
-        let result = format!(
-            "{}\nAdvisory unit test reviews (untrusted, may predate later edits): {}",
-            serde_json::to_string(&done)?,
-            reviews.join("\n")
-        );
+        if stage == Stage::Baseline {
+            return Ok(done.remove(&1).context("missing baseline handoff")?.handoff);
+        }
+        let summaries: Vec<_> = done
+            .values()
+            .map(|c| {
+                (
+                    c.assignment.id,
+                    &c.assignment.title,
+                    &c.assignment.files,
+                    c.slot,
+                    self.safe(&c.handoff, 900),
+                )
+            })
+            .collect();
+        let mut result = serde_json::to_string(&summaries)?;
+        if !reviews.is_empty() {
+            result.push_str(&format!(
+                "\nEarlier advisory review (untrusted): {}",
+                reviews.join("\n")
+            ));
+        }
         *self.contributions.lock().unwrap() = done;
         Ok(result)
     }

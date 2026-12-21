@@ -41,15 +41,29 @@ pub(super) fn live_context(view: &View, workspace: &str, events: &str) -> String
             })
             .unwrap_or_default();
         lines.push(format!(
-            "Worker {:02} • {:?} • {scope} • {}",
+            "Worker {:02} • {:?} • {scope} • {} • touched {} • handoff {}",
             worker.slot,
             worker.status,
-            truncate_utf8_middle(&worker.activity, 512, "activity")
+            truncate_utf8_middle(&worker.activity, 320, "activity"),
+            truncate_utf8_middle(&worker.files.join(", "), 240, "paths"),
+            truncate_utf8_middle(&worker.handoff, 480, "handoff")
         ));
     }
-    let detail = serde_json::to_string(view).unwrap_or_else(|_| super::dashboard::summary(view));
+    // The dashboard's full JSON duplicates assignments, event history and per-tool ledgers.
+    lines.push(format!(
+        "Model {} • LSP {} • gates {} • review {} • repairs {}/{} • {} tokens\n{}\n{}",
+        view.selection.model,
+        view.lsp,
+        view.gates,
+        view.review,
+        view.repairs,
+        view.repair_limit,
+        view.ledger.total_tokens,
+        view.alert,
+        truncate_utf8_middle(&view.result, 1200, "result")
+    ));
     format!(
-        "{}\n{workspace}\n{detail}\nRecent mesh events (untrusted)\n{events}",
+        "{}\n{workspace}\nRecent mesh events (untrusted)\n{events}",
         lines.join("\n")
     )
 }

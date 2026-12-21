@@ -145,6 +145,12 @@ pub(crate) fn is_subagent() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn is_writer() -> bool {
+    ACTOR
+        .try_with(|actor| matches!(actor, Actor::Worker(remote) if remote.writer && !remote.handoff_only && !remote.verifier))
+        .unwrap_or(false)
+}
+
 pub(crate) fn record_truncation() -> Option<u8> {
     ACTOR
         .try_with(|actor| match actor {
