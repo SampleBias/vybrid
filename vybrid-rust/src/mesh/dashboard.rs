@@ -146,6 +146,9 @@ fn rows(v: &View, selected: usize, inspect: bool, width: usize) -> Vec<(Color, S
             v.review, v.repairs, v.repair_limit
         ),
     ));
+    if !v.alert.is_empty() {
+        lines.push((WARN, v.alert.clone()));
+    }
     if inspect {
         let w = &v.workers[selected - 1];
         lines.push((
@@ -243,6 +246,9 @@ pub(super) fn summary(v: &View) -> String {
             w.files.join(", "),
             w.activity
         ));
+    }
+    if !v.alert.is_empty() {
+        lines.push(v.alert.clone());
     }
     if !v.result.is_empty() {
         lines.push(v.result.clone());

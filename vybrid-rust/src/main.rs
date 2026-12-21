@@ -239,6 +239,15 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         }
 
+        if input.eq_ignore_ascii_case("/control") {
+            #[cfg(unix)]
+            if let Err(error) = mesh::attach().await {
+                ui::print_error(&format!("Control: {error:#}"));
+            }
+            #[cfg(not(unix))]
+            println!("Mesh requires a Linux desktop.");
+            continue;
+        }
         if input.eq_ignore_ascii_case("/dash") || input.eq_ignore_ascii_case("/dashboard") {
             println!("Start a mesh with /mesh or /mesh <task>, then open /dash.");
             continue;
@@ -1100,6 +1109,33 @@ async fn dismiss_spinner(spinner: &mut Option<ui::SpinnerGuard>) {
     }
 }
 
+#[cfg(unix)]
+fn retain_mesh_draft(
+    conversation: &mut Conversation,
+    content: &str,
+    calls: &[ToolCall],
+    count: u8,
+) -> Result<()> {
+    // A truncated tool request is evidence for the next turn, never an executable message.
+    let mut draft = format!("[Incomplete draft {count}. No tools executed.]\n{content}");
+    for call in calls {
+        draft.push_str(&format!(
+            "\nUnsent {} draft: {}",
+            call.function.name, call.function.arguments
+        ));
+    }
+    if !content.is_empty() || !calls.is_empty() {
+        conversation.add_assistant_message(Message {
+            role: "assistant".into(),
+            content: Some(draft),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+    }
+    anyhow::ensure!(count < 3, mesh::WorkerLimit::Length);
+    Ok(())
+}
+
 /// Process AI response with streaming and tool calls
 async fn process_ai_response(
     client: &GroqClient,
@@ -1120,10 +1156,7 @@ async fn process_ai_response(
     if depth >= turn.max_rounds {
         #[cfg(unix)]
         if mesh::is_subagent() {
-            anyhow::bail!(
-                "Reached {} tool rounds. Ask Primary for guidance and retry to continue from the current files.",
-                turn.max_rounds
-            );
+            anyhow::bail!(mesh::WorkerLimit::Rounds(turn.max_rounds));
         }
         println!(
             "{}",
@@ -1513,6 +1546,13 @@ async fn process_ai_response(
                 .iter()
                 .any(|tc| !tc.function.name.trim().is_empty()),
         ) {
+            #[cfg(unix)]
+            if finish_reason.as_deref() == Some("length") {
+                if let Some(count) = mesh::record_truncation() {
+                    retain_mesh_draft(conversation, &final_content, &tool_calls, count)?;
+                    conversation.add_user_message("[Vybrid] The incomplete draft above did not run. Use a small complete edit of at most 80 lines now. Do not regenerate a whole file. Re-read current contents between edits.");
+                }
+            }
             if attempt < MAX_STREAM_ATTEMPTS {
                 let incremental = if finish_reason.as_deref() == Some("length") {
                     " If a large code or tool payload was cut off, split it into small complete edits. For a new large file, create a small scaffold first, then read and extend it with incremental edits."
@@ -1956,6 +1996,10 @@ fn show_help() {
     println!(
         "  {} - Start five Vybrid workers under Primary with UT and Rust Analyzer",
         style("/mesh [task]").yellow()
+    );
+    println!(
+        "  {} - Attach to this checkout’s active mesh from a second terminal",
+        style("/control").yellow()
     );
     println!(
         "  {} - Monitor and control the active mesh",

@@ -60,6 +60,8 @@ pub(super) enum Event {
     Done {
         summary: String,
         blocked: bool,
+        retryable: bool,
+        exhausted: bool,
     },
     Cancel,
     Beat,

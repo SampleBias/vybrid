@@ -36,6 +36,10 @@ exec "$@"
     }
 
     fn start(sandbox: &'a Sandbox, provider: &Provider) -> Self {
+        Self::with_rounds(sandbox, provider, 48)
+    }
+
+    fn with_rounds(sandbox: &'a Sandbox, provider: &Provider, rounds: u32) -> Self {
         let adapter = Self::adapter(sandbox);
         let cwd = sandbox.project.join("nested dir");
         fs::create_dir_all(&cwd).unwrap();
@@ -44,6 +48,7 @@ exec "$@"
             .command(Some(provider))
             .current_dir(cwd)
             .env("VYBRID_MESH_TERMINAL", adapter)
+            .env("VYBRID_MAX_TOOL_ROUNDS", rounds.to_string())
             .env("VYBRID_MESH_CONCURRENCY", "3")
             .env("VYBRID_RUST_LSP_COMMAND", "missing-mesh-test-analyzer")
             .env("VYBRID_VERIFIER_MODEL", "must-not-switch")
@@ -338,11 +343,8 @@ fn primary_chats_during_a_blocked_task_and_keeps_controls_responsive() {
                             .is_some_and(|s| s.contains("staged source"))));
                 return Some(Reply::Text("Resume after approving the staged source."));
             }
-            let deadline = Instant::now() + Duration::from_secs(8);
-            while !release.load(Ordering::Relaxed) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            return Some(Reply::Text(
+            return Some(Reply::Deferred(
+                release.clone(),
                 "Worker one needs permission for the staged source. Use /mesh allow src/lib.rs.",
             ));
         }
@@ -398,6 +400,131 @@ fn primary_chats_during_a_blocked_task_and_keeps_controls_responsive() {
         .iter()
         .filter(|request| !user_text(request).contains("MESH CHAT"))
         .all(|request| !user_text(request).contains("Why is worker one blocked?")));
+}
+
+#[test]
+fn control_follows_the_worktree_and_unblocks_a_dependency_without_replaying_edits() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(|agent, request| {
+        let text = user_text(request);
+        if text.contains("MESH CHAT") {
+            assert!(text.contains("Recent mesh events"));
+            assert!(text.contains("Need a smaller step"));
+            assert!(tool_names(request).is_empty());
+            return Some(Reply::Text("Worker one needs a smaller step."));
+        }
+        if text.contains("MESH ASSIGNMENT 1") && !text.contains("Small steps please") {
+            return Some(Reply::Text(
+                "BLOCKED INPUT Need a smaller step. secret-mesh-test",
+            ));
+        }
+        if text.contains("MESH ASSIGNMENT 2") && count_calls(request) > 0 {
+            if text.contains("MESH HANDOFF CORRECTION") {
+                assert!(tool_names(request).is_empty());
+                assert_eq!(count_calls(request), 1);
+                return Some(Reply::Text("READY Wrote notes.md once."));
+            }
+            return Some(Reply::Text("Wrote notes.md."));
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Document without interruptions.");
+    primary.wait(|p| {
+        p.report()
+            .is_some_and(|r| r["phase"] == "Waiting for guidance, retry or reassignment")
+    });
+    let report = primary.report().unwrap();
+    assert_eq!(report["workers"][1]["status"], "Ready", "{report}");
+    assert_eq!(report["workers"][4]["status"], "Waiting");
+    assert!(report["events"]
+        .to_string()
+        .contains("Correcting a malformed handoff"));
+    assert!(!report.to_string().contains("secret-mesh-test"));
+    let other = Sandbox::with_crate(true);
+    let wrong = run_with_input(&mut other.command(Some(&provider)), "/control\nexit\n");
+    assert!(format!(
+        "{}{}",
+        String::from_utf8_lossy(&wrong.stdout),
+        String::from_utf8_lossy(&wrong.stderr)
+    )
+    .contains("no active mesh for this checkout"));
+
+    primary.enter("/mesh pause");
+    primary.wait(|p| p.report().is_some_and(|r| r["paused"] == true));
+    primary.enter("/mesh retry 5");
+    primary.wait(|p| p.report().is_some_and(|r| r["paused"] == false));
+    primary.enter("/mesh pause");
+    primary.wait(|p| p.report().is_some_and(|r| r["paused"] == true));
+    let log = sandbox.root.join("operator.log");
+    let mut operator = sandbox
+        .command(Some(&provider))
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let input = operator.stdin.as_mut().unwrap();
+    writeln!(input, "/control\n/logs primary\n/logs 1\n/mesh allow src/lib.rs\n/mesh cancel\n!touch forbidden\nHow do I help?").unwrap();
+    primary.wait(|_| {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("Primary> Worker one needs a smaller step.")
+    });
+    let transcript = fs::read_to_string(&log).unwrap();
+    assert!(transcript.contains("Worker 01 • generation"));
+    assert!(transcript.contains("Primary • Primary planning"));
+    assert!(transcript.contains("No change made."));
+    assert!(!transcript.contains("secret-mesh-test"));
+    assert!(!sandbox.project.join("forbidden").exists());
+    writeln!(
+        input,
+        "/mesh guide 1 Small steps please\n/mesh retry 1\n/detach\nexit"
+    )
+    .unwrap();
+    assert!(operator.wait().unwrap().success());
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    assert_eq!(report["phase"], "READY_FOR_HUMAN_TESTING", "{report}");
+    assert_eq!(report["attempts"].as_array().unwrap().len(), 6);
+    assert!(report["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Control applied • retry 1")));
+    assert!(!report["events"].to_string().contains("Small steps please"));
+    primary.finish();
+}
+
+#[test]
+fn malformed_worker_handoff_gets_only_one_correction_and_remains_blocked() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(|agent, request| {
+        if user_text(request).contains("MESH ASSIGNMENT 1") {
+            return Some(Reply::Text("Missing evidence."));
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Check the handoff.");
+    primary.wait(|p| {
+        p.report()
+            .is_some_and(|r| r["phase"] == "Waiting for guidance, retry or reassignment")
+    });
+    assert_eq!(
+        provider
+            .requests(Agent::Implementer)
+            .iter()
+            .filter(|r| user_text(r).contains("MESH ASSIGNMENT 1"))
+            .count(),
+        2
+    );
+    assert_eq!(primary.report().unwrap()["workers"][0]["status"], "Blocked");
+    primary.enter("/mesh cancel");
+    primary.wait(|p| p.report().is_some_and(|r| r["phase"] == "Cancelled"));
+    primary.finish();
 }
 
 #[test]
@@ -562,6 +689,9 @@ fn invalid_review_and_edits_during_review_cannot_accept_the_integrated_change() 
                 .as_str()
                 .unwrap()
                 .contains("required format"));
+            assert!(report["events"]
+                .to_string()
+                .contains("Advisory self-review"));
         }
         primary.finish();
     }
@@ -724,6 +854,7 @@ fn killing_primary_during_a_gate_stops_cargo_descendants_and_workers() {
     let content = r#"
 #[test]
 fn waits_for_primary() {
+    if !std::path::Path::new(".git").is_dir() { return; }
     for key in ["GROQ_API_KEY", "OPENROUTER_API_KEY", "LM_STUDIO_API_KEY", "VYBRID_MESH_TICKET"] {
         assert!(std::env::var_os(key).is_none());
     }
@@ -817,6 +948,11 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
         if user_text(request).contains("MESH CHAT") {
             std::thread::sleep(Duration::from_millis(500));
             return Some(Reply::Text("All five workers are ready."));
+        }
+        if user_text(request).contains("MESH ASSIGNMENT 1")
+            && !user_text(request).contains("Resume from control")
+        {
+            return Some(Reply::Text("BLOCKED INPUT Waiting for guidance."));
         }
         simple_response(agent, request)
     });
@@ -922,8 +1058,24 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     }
     // A line queued in canonical mode can arrive with Enter translated to LF.
     expect(b"You>");
+    master.write_all(b"/mesh Document the project.\r").unwrap();
+    expect(b"Primary");
+    primary.wait(|p| {
+        p.report()
+            .is_some_and(|r| r["workers"][0]["status"] == "Blocked")
+    });
     master.write_all(b"/dashboard\n").unwrap();
     expect(b"\x1b[?1049h");
+    let attached = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "/control\n/status\n/mesh guide 1 Resume from control\n/mesh retry 1\n/detach\nexit\n",
+    );
+    assert!(String::from_utf8_lossy(&attached.stdout).contains("Retry requested"));
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    assert_eq!(
+        primary.report().unwrap()["phase"],
+        "READY_FOR_HUMAN_TESTING"
+    );
     master.write_all(b"q").unwrap();
     expect(b"\x1b[?1049l");
     expect(b"You>");
@@ -933,4 +1085,159 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     master.write_all(b"exit\r").unwrap();
     expect(b"Goodbye!");
     assert!(primary.process.wait().unwrap().success());
+}
+
+#[test]
+fn capped_workers_retain_drafts_without_replaying_the_assignment() {
+    for length in [true, false] {
+        let sandbox = Sandbox::with_crate(true);
+        let provider = Provider::scripted(move |agent, request| {
+            if user_text(request).contains("MESH ASSIGNMENT 1") {
+                return Some(if length {
+                    Reply::Length("Draft for a small edit")
+                } else {
+                    Reply::Tool("read_file", json!({"file_path":"src/lib.rs"}))
+                });
+            }
+            simple_response(agent, request)
+        });
+        let mut primary = Primary::with_rounds(&sandbox, &provider, 2);
+        primary.enter("/mesh Preserve unfinished work");
+        primary.wait(|p| {
+            p.report()
+                .is_some_and(|r| r["phase"] == "Waiting for guidance, retry or reassignment")
+        });
+        let report = primary.report().unwrap();
+        let worker = &report["workers"][0];
+        assert_eq!(worker["status"], "Blocked");
+        let calls: Vec<_> = provider
+            .requests(Agent::Implementer)
+            .into_iter()
+            .filter(|r| user_text(r).contains("MESH ASSIGNMENT 1"))
+            .collect();
+        if length {
+            assert_eq!(calls.len(), 3);
+            assert!(calls[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "assistant"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Draft for a small edit"))
+                    && m["tool_calls"].is_null()));
+            assert!(worker["handoff"]
+                .to_string()
+                .contains("Three completion limits"));
+        } else {
+            assert_eq!(calls.len(), 2);
+            assert!(worker["handoff"]
+                .to_string()
+                .contains("Reached 2 tool rounds"));
+        }
+        primary.enter("/mesh cancel");
+        primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+        primary.finish();
+    }
+}
+
+#[test]
+fn operational_blocker_and_integration_gap_are_repaired_without_operator_input() {
+    let sandbox = Sandbox::with_crate(true);
+    let integrations = std::sync::atomic::AtomicUsize::new(0);
+    let provider = Provider::scripted(move |agent, request| {
+        let text = user_text(request);
+        if text.contains("MESH DELEGATION") && text.contains("Original assignments:") {
+            return Some(Reply::Text(
+                r#"{"repairs":[{"id":1,"instructions":"Verify the missing edge case"}]}"#,
+            ));
+        }
+        if text.contains("MESH ASSIGNMENT 1")
+            && !text.contains("ADJUST:")
+            && !text.contains("missing edge case")
+        {
+            return Some(Reply::Text("BLOCKED Need to work in smaller steps."));
+        }
+        if text.contains("MESH INTEGRATION")
+            && integrations.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+        {
+            return Some(Reply::Text("BLOCKED Missing evidence for a boundary case."));
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Handle a temporary blocker");
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    assert_eq!(
+        report["phase"], "READY_FOR_HUMAN_TESTING",
+        "{}",
+        report["result"]
+    );
+    assert_eq!(report["repairs"], 1);
+    assert!(report["events"]
+        .to_string()
+        .contains("Retrying assignment 1"));
+    assert!(
+        report["events"].to_string().contains("unit tests passed"),
+        "{}",
+        report["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e.to_string().contains("Preview"))
+            .map(Value::to_string)
+            .collect::<String>()
+    );
+    let calls = provider.requests(Agent::Implementer);
+    for slot in 2..=5 {
+        let review = calls
+            .iter()
+            .find(|r| user_text(r).starts_with(&format!("MESH SUPPORT {slot}")))
+            .unwrap();
+        let tools = review["tools"].to_string();
+        assert!(
+            tools.contains("run_targeted_test")
+                && !tools.contains("edit_file")
+                && !tools.contains("create_file")
+        );
+    }
+    assert_eq!(provider.requests(Agent::Verifier).len(), 1);
+    primary.finish();
+}
+
+#[test]
+fn slow_review_yields_to_a_runnable_owner_after_automatic_reconnect() {
+    let sandbox = Sandbox::with_crate(true);
+    let hold = sandbox.home.join("hold-third");
+    fs::write(&hold, "disabled").unwrap();
+    let provider = Provider::scripted(|agent, request| {
+        if user_text(request).contains("MESH SUPPORT 5") {
+            return Some(Reply::Stall(Duration::from_secs(60)));
+        }
+        if user_text(request).contains("MESH ASSIGNMENT 3") && count_calls(request) == 0 {
+            return Some(Reply::Tool("run_targeted_test", json!({"filter":"test"})));
+        }
+        simple_response(agent, request)
+    });
+    let mut primary = Primary::start(&sandbox, &provider);
+    primary.enter("/mesh Reconnect and prioritize implementation");
+    primary.wait(|p| p.log().contains("Agent 03 Disconnected"));
+    fs::remove_file(hold).unwrap();
+    primary.wait(|p| p.report().is_some_and(|r| r["busy"] == false));
+    let report = primary.report().unwrap();
+    assert_eq!(
+        report["phase"], "READY_FOR_HUMAN_TESTING",
+        "{}",
+        report["result"]
+    );
+    assert_eq!(report["workers"][2]["generation"], 2);
+    assert_eq!(report["workers"][4]["generation"], 1);
+    assert!(report["events"]
+        .to_string()
+        .contains("run_targeted_test • ok"));
+    assert!(report["reviews"]
+        .to_string()
+        .contains("Advisory review time limit reached"));
+    primary.finish();
 }

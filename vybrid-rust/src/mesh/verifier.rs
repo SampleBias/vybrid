@@ -23,21 +23,34 @@ fn identity() -> Identity {
 
 pub(super) fn tools() -> &'static [Tool] {
     static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-        workspace::tools(false)
-            .iter()
-            .filter(|tool| {
-                AgentRole::Verifier
-                    .tools()
-                    .iter()
-                    .any(|t| t.function.name == tool.function.name)
-            })
+        // The verifier has its own read-only Cargo contract, independent of worker tools.
+        AgentRole::Verifier.tools().iter()
+            .filter(|t| matches!(t.function.name.as_str(), "read_file" | "read_multiple_files" | "run_cargo"))
             .cloned()
-            .collect()
+            .map(|mut tool| {
+                if tool.function.name == "run_cargo" {
+                    tool.function.description = r#"Only targeted tests in this checkout. Use {"subcommand":"test","extra_args":["module::case"]} or {"subcommand":"test","extra_args":["--test","cli"]}."#.into();
+                    tool.function.parameters = serde_json::json!({
+                        "type":"object","additionalProperties":false,
+                        "properties":{
+                            "subcommand":{"type":"string","enum":["test"]},
+                            "package":{"type":"string"},
+                            "extra_args":{"type":"array","minItems":1,"items":{"type":"string"}}
+                        },
+                        "required":["subcommand","extra_args"]
+                    });
+                }
+                tool
+            }).collect()
     });
     &TOOLS
 }
 
 pub(super) async fn tool(name: &str, raw: &str, runtime: &ToolRuntime) -> Result<ToolOutcome> {
+    ensure!(
+        tools().iter().any(|t| t.function.name == name),
+        "tool unavailable to the mesh verifier"
+    );
     AgentRole::Verifier
         .check_call(name, raw)
         .map_err(anyhow::Error::msg)?;
@@ -117,6 +130,8 @@ pub(crate) async fn entry(path: PathBuf, args: RunArgs) -> Result<ExitCode> {
         tx,
         writer: false,
         verifier: true,
+        handoff_only: false,
+        truncations: Default::default(),
     };
     let run = ACTOR.scope(Actor::Worker(remote), crate::headless::run(config, args));
     let supervised = crate::process_tree::CANCELLATION.scope(link.lost.clone(), run);

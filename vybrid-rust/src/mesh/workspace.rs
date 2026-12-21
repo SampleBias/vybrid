@@ -32,8 +32,22 @@ fn advertised(write: bool) -> Vec<Tool> {
     for tool in &mut tools {
         let description = match tool.function.name.as_str() {
             "create_file" => "Create a NEW file at an assigned relative path. Never overwrites.",
-            "edit_file" => "Replace an exact snippet in an assigned file after read_file. Use a relative path.",
-            "run_cargo" => "Ask Primary to run cargo test with a specific test filter or test target. Do not set manifest_path or working_directory.",
+            "edit_file" => {
+                tool.function.description.push_str(" Read the assigned relative path before every edit. Use small complete replacements.");
+                continue;
+            }
+            "run_cargo" => {
+                tool.function.name = "run_targeted_test".into();
+                tool.function.parameters = json!({
+                    "type":"object","additionalProperties":false,
+                    "properties":{
+                        "filter":{"type":"string","description":"Unit test name or module substring"},
+                        "package":{"type":"string","description":"Optional exact Cargo package name"},
+                        "test_target":{"type":"string","description":"Exact integration test target, e.g. cli for tests/cli.rs"}
+                    }
+                });
+                r#"Run a unit test by filter or a named integration test. Supply {"filter":"module::case"} or {"test_target":"cli"}. Optionally include package. No flags or paths. Primary runs the full gates."#
+            }
             _ => continue,
         };
         tool.function.description = description.into();
@@ -64,7 +78,7 @@ pub(super) fn primary_tools() -> &'static [Tool] {
     static PRIMARY: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         advertised(false)
             .into_iter()
-            .filter(|tool| tool.function.name != "run_cargo")
+            .filter(|tool| tool.function.name != "run_targeted_test")
             .collect()
     });
     &PRIMARY
@@ -275,6 +289,102 @@ pub(super) async fn listing(root: &Path, filter: &str) -> Result<String> {
     ))
 }
 
+async fn metadata(root: &Path) -> Result<Value> {
+    let mut cmd = tokio::process::Command::new("cargo");
+    crate::process_tree::strip_credentials(&mut cmd);
+    let child = cmd
+        .args(["metadata", "--offline", "--no-deps", "--format-version=1"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let result = lifecycle::finish_within(child, std::time::Duration::from_secs(15)).await?;
+    ensure!(
+        result.status.success(),
+        "Cargo could not enumerate targets: {}",
+        clean(&String::from_utf8_lossy(&result.stderr), 240)
+    );
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+async fn test_request(input: &Value, root: &Path) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Test {
+        package: Option<String>,
+        filter: Option<String>,
+        test_target: Option<String>,
+    }
+    let Test {
+        mut package,
+        filter,
+        test_target,
+    } = serde_json::from_value(input.clone())?;
+    ensure!(
+        test_target.is_some() || filter.is_some(),
+        "specify a filter or test_target"
+    );
+    for item in [&package, &filter, &test_target].into_iter().flatten() {
+        ensure!(
+            !item.trim().is_empty()
+                && !item.starts_with('-')
+                && !item.contains(['*', '?', '['])
+                && !item.chars().any(char::is_control),
+            "expected a literal name, without flags or globs"
+        );
+    }
+    let mut extra = vec!["--offline".to_owned()];
+    if package.is_some() || test_target.is_some() {
+        let info = metadata(root).await?;
+        let packages = info["packages"].as_array().context("no Cargo packages")?;
+        let names: Vec<_> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
+        if let Some(name) = &package {
+            ensure!(
+                names.contains(&name.as_str()),
+                "available packages: {}",
+                names.join(", ")
+            );
+        }
+        if let Some(target) = test_target {
+            let available: Vec<_> = packages
+                .iter()
+                .filter(|p| package.as_ref().is_none_or(|n| p["name"] == *n))
+                .flat_map(|p| p["targets"].as_array().into_iter().flatten())
+                .filter(|t| t["kind"][0] == "test")
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            ensure!(available.contains(&target.as_str()), "unknown integration test {target}. Available targets: {:?}. For unit tests use filter", available);
+            if package.is_none() {
+                let mut owners = packages
+                    .iter()
+                    .filter(|p| {
+                        p["targets"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|t| t["kind"][0] == "test" && t["name"] == target)
+                    })
+                    .filter_map(|p| p["name"].as_str());
+                package = owners.next().map(str::to_owned);
+                ensure!(
+                    owners.next().is_none(),
+                    "multiple packages have test {target}. Include package"
+                );
+            }
+            extra.extend(["--test".into(), target]);
+        }
+    }
+    if package.is_none() {
+        extra.push("--workspace".into());
+    }
+    extra.extend(filter);
+    let mut args = json!({"subcommand":"test","package":package,"extra_args":extra});
+    target_test(&mut args, root)?;
+    Ok(args)
+}
+
 pub(super) fn target_test(args: &mut Value, root: &Path) -> Result<()> {
     ensure!(
         args["subcommand"] == "test"
@@ -285,6 +395,15 @@ pub(super) fn target_test(args: &mut Value, root: &Path) -> Result<()> {
     let extra = args["extra_args"]
         .as_array()
         .context("supply a test filter or --test target")?;
+    if extra.iter().any(|v| v == "--workspace") {
+        ensure!(
+            !extra
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s == "--test" || s.starts_with("--test=")),
+            "select one package for an integration test"
+        );
+    }
     let mut iter = extra.iter().filter_map(Value::as_str);
     let mut targeted = false;
     while let Some(flag) = iter.next() {
@@ -313,6 +432,7 @@ pub(super) fn target_test(args: &mut Value, root: &Path) -> Result<()> {
             | "--quiet"
             | "-v"
             | "--verbose"
+            | "--workspace"
             | "--offline"
             | "--locked"
             | "--frozen"
@@ -425,6 +545,107 @@ fn prepare(args: &Value, path: &str, version: &Version) -> Result<(String, Strin
 }
 
 impl Task {
+    // Reviewers test an immutable Git snapshot in a private directory. Cargo
+    // may generate a lock file or run build scripts while the writers progress.
+    async fn test_checkout(&self) -> Result<(tempfile::TempDir, std::path::PathBuf, String)> {
+        let roots = &self.pool.roots;
+        let tree = self
+            .work
+            .0
+            .lock()
+            .await
+            .unchanged(&roots.cargo)
+            .await?
+            .checkout_tree()?
+            .to_owned();
+        let dir = tempfile::tempdir_in(roots.runtime.path())?;
+        let index = dir.path().join("index");
+        let work = dir.path().join("source");
+        lifecycle::git(&roots.git, &["read-tree", &tree], Some(&index)).await?;
+        let prefix = format!("--prefix={}/", work.display());
+        lifecycle::git(
+            &roots.git,
+            &["checkout-index", "--all", &prefix],
+            Some(&index),
+        )
+        .await?;
+        let cwd = work.join(roots.cargo.strip_prefix(&roots.git)?);
+        Ok((dir, cwd, tree))
+    }
+
+    pub(super) async fn review_units(&self, slot: usize) -> Result<String> {
+        let _permit = self.ctrl.permit().await?;
+        let (_dir, cwd, tree) = self.test_checkout().await?;
+        let meta = metadata(&cwd).await?;
+        let targets = meta["packages"]
+            .as_array()
+            .context("no package metadata")?
+            .iter()
+            .flat_map(|pkg| pkg["targets"].as_array().into_iter().flatten());
+        let mut extra = vec!["--offline", "--workspace"];
+        let mut library = false;
+        let mut bins = false;
+        for target in targets {
+            if target["test"] == true {
+                match target["kind"][0].as_str() {
+                    Some("lib" | "proc-macro") => library = true,
+                    Some("bin") => bins = true,
+                    _ => {}
+                }
+            }
+        }
+        if library {
+            extra.push("--lib");
+        }
+        if bins {
+            extra.push("--bins");
+        }
+        ensure!(library || bins, "no unit test targets in this workspace");
+        let args = json!({"subcommand":"test","extra_args":extra,"working_directory":cwd});
+        AgentRole::Verifier
+            .check_call("run_cargo", &args.to_string())
+            .map_err(anyhow::Error::msg)?;
+        let runtime = ToolRuntime {
+            output_store: output::ToolOutputStore::new(self.output.join(format!("worker-{slot}"))),
+            ..Default::default()
+        };
+        let result = self.snapshot_test(slot, args, &runtime).await?;
+        let label = if result.success() { "passed" } else { "failed" };
+        Ok(format!(
+            "Snapshot {tree} unit tests {label} • {}",
+            self.redact(&output::truncate_utf8_middle(
+                &result.output,
+                1600,
+                "unit test preview"
+            ))
+        ))
+    }
+
+    async fn snapshot_test(
+        &self,
+        slot: usize,
+        args: Value,
+        runtime: &ToolRuntime,
+    ) -> Result<ToolOutcome> {
+        self.ctrl.check()?;
+        let cancel = self.ctrl.cancel.child_token();
+        let raw = args.to_string();
+        let run = crate::process_tree::CANCELLATION.scope(
+            cancel.clone(),
+            executor::execute_tool_outcome("run_cargo", &raw, runtime),
+        );
+        tokio::pin!(run);
+        let result = tokio::select! {
+            result = &mut run => result?,
+            _ = self.ctrl.board.test_deadline(slot) => {
+                cancel.cancel();
+                let _ = run.await;
+                bail!("unit test preview timed out. Primary will run final gates");
+            }
+        };
+        Ok(result)
+    }
+
     pub(super) async fn tool(
         &self,
         mut worker: Option<&mut Access>,
@@ -518,27 +739,15 @@ impl Task {
                 }
                 result
             }
-            "run_cargo" => {
-                ensure!(
-                    worker.is_some(),
-                    "Primary inspects the project without running tests during planning"
-                );
-                target_test(&mut args, root)?;
-                let state = self.work.0.lock().await;
-                state.unchanged(root).await?;
+            "run_targeted_test" => {
+                let worker = worker.context(
+                    "Primary inspects the project without running tests during planning",
+                )?;
+                let (_dir, cwd, _) = self.test_checkout().await?;
+                args = test_request(&args, &cwd).await?;
                 self.ctrl.check()?;
-                ensure!(
-                    worker.as_deref().is_some_and(|a| !a.lost.is_cancelled()),
-                    "worker disconnected"
-                );
-                let result = crate::process_tree::CANCELLATION
-                    .scope(
-                        self.ctrl.cancel.clone(),
-                        executor::execute_tool_outcome(name, &args.to_string(), runtime),
-                    )
-                    .await;
-                state.unchanged(root).await?;
-                return result;
+                ensure!(!worker.lost.is_cancelled(), "worker disconnected");
+                return self.snapshot_test(worker.slot, args, runtime).await;
             }
             "edit_file" | "create_file" => {
                 self.edit(
@@ -658,6 +867,9 @@ impl Task {
             "a concurrent edit changed the contents of {path}"
         );
         state.expected = Some(after);
+        self.ctrl
+            .board
+            .update(|v| v.progress = std::time::Instant::now());
         worker.protected_edits.remove(path);
         if path.ends_with(".rs") && self.pool.lsp.is_connected().await {
             if let Err(error) = self.pool.lsp.sync_document(&absolute, &intended).await {
@@ -677,10 +889,11 @@ mod tests {
     fn worker_tools_deny_unassigned_writes_and_shell_access() {
         assert!(primary_tools().iter().all(|t| !matches!(
             t.function.name.as_str(),
-            "edit_file" | "create_file" | "run_cargo"
+            "edit_file" | "create_file" | "run_cargo" | "run_targeted_test"
         )));
         for writer in [false, true] {
             let has = |name: &str| tools(writer).iter().any(|t| t.function.name == name);
+            assert!(has("run_targeted_test") && !has("run_cargo"));
             assert_eq!(has("edit_file"), writer);
             assert_eq!(has("create_file"), writer);
             for denied in [
@@ -692,6 +905,40 @@ mod tests {
             ] {
                 assert!(!has(denied));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn targeted_tests_resolve_real_nondefault_workspace_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['a','b']\ndefault-members=['a']\n",
+        )
+        .unwrap();
+        for name in ["a", "b"] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.join("tests")).unwrap();
+            std::fs::write(
+                path.join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='0.1.0'\n"),
+            )
+            .unwrap();
+            std::fs::write(path.join("tests/shared.rs"), "").unwrap();
+        }
+        std::fs::write(root.join("b/tests/cli.rs"), "").unwrap();
+        let args = test_request(&json!({"test_target":"cli"}), root)
+            .await
+            .unwrap();
+        assert_eq!(args["package"], "b");
+        for invalid in [
+            json!({"test_target":"shared"}),
+            json!({"test_target":"unknown"}),
+            json!({"filter":"--release"}),
+            json!({"filter":"x","extra_args":["--lib"]}),
+        ] {
+            assert!(test_request(&invalid, root).await.is_err());
         }
     }
 

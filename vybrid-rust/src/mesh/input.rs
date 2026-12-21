@@ -137,14 +137,9 @@ pub(super) fn read_line(
     mut previous: View,
     notices: Notices,
 ) -> io::Result<Option<String>> {
-    terminal::enable_raw_mode()?;
-    let _restore = RawPrompt;
-    execute!(io::stdout(), EnableBracketedPaste)?;
-    let mut draft = Draft::default();
-    let mut redraw = true;
     let mut first = true;
-    loop {
-        let notice = if first || changes.has_changed().unwrap_or(false) {
+    read_prompt(notices, || {
+        if first || changes.has_changed().unwrap_or(false) {
             first = false;
             let view = changes.borrow_and_update().clone();
             let notice = announcement(&previous, &view);
@@ -152,7 +147,21 @@ pub(super) fn read_line(
             notice
         } else {
             None
-        };
+        }
+    })
+}
+
+pub(super) fn read_prompt(
+    notices: Notices,
+    mut update: impl FnMut() -> Option<String>,
+) -> io::Result<Option<String>> {
+    terminal::enable_raw_mode()?;
+    let _restore = RawPrompt;
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    let mut draft = Draft::default();
+    let mut redraw = true;
+    loop {
+        let notice = update();
         let reply = notices.take();
         if redraw || notice.is_some() {
             draft.draw(notice.as_deref())?;

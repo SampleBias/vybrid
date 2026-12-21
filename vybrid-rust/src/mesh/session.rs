@@ -9,21 +9,18 @@ use crate::{lifecycle, menu, ui, Config, Conversation, GroqClient, Message, Rust
 use anyhow::{bail, ensure, Context, Result};
 use dialoguer::Confirm;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 struct Session {
     pool: Arc<Pool>,
     job: Option<(Arc<Task>, JoinHandle<()>)>,
-    lsp_root: PathBuf,
-    lsp_command: String,
     own_lsp: bool,
     initial: Option<View>,
     chat: Chat,
 }
 
-fn slot(input: &str) -> Result<usize> {
+pub(super) fn slot(input: &str) -> Result<usize> {
     input
         .parse::<usize>()
         .ok()
@@ -31,13 +28,13 @@ fn slot(input: &str) -> Result<usize> {
         .context("choose a worker from 1 through 5")
 }
 
-fn split(input: &str) -> (&str, &str) {
+pub(super) fn split(input: &str) -> (&str, &str) {
     input
         .split_once(char::is_whitespace)
         .map_or((input, ""), |(cmd, args)| (cmd, args.trim()))
 }
 
-fn confirm(label: &str) -> bool {
+pub(super) fn confirm(label: &str) -> bool {
     std::io::stdin().is_terminal()
         && Confirm::new()
             .with_prompt(label)
@@ -47,15 +44,17 @@ fn confirm(label: &str) -> bool {
 }
 
 pub(super) fn announcement(before: &View, now: &View) -> Option<String> {
-    if before.busy && !now.busy {
+    if before.busy && !now.busy
+        || now.paused
+            && now.active_operations == 0
+            && (!before.paused || before.active_operations != 0)
+    {
         return Some(dashboard::summary(now));
     }
-    if now.online() == COUNT && before.online() != COUNT {
-        return Some(format!(
-            "Primary • 5/5 online • UT on • Rust Analyzer {}",
-            now.lsp
-        ));
+    if !now.alert.is_empty() && now.alert != before.alert {
+        return Some(now.alert.clone());
     }
+    // A watch receiver can see registration and a blocked handoff in the same update.
     let failures: Vec<_> = before
         .workers
         .iter()
@@ -81,10 +80,199 @@ pub(super) fn announcement(before: &View, now: &View) -> Option<String> {
             dashboard::summary(now)
         ));
     }
+    if now.online() == COUNT && before.online() != COUNT {
+        return Some(format!(
+            "Primary • 5/5 online • UT on • Rust Analyzer {}",
+            now.lsp
+        ));
+    }
     if now.lsp != before.lsp && now.lsp.starts_with("Error") {
         return Some(format!("Rust Analyzer {} • /mesh lsp", now.lsp));
     }
     None
+}
+
+pub(super) async fn control(
+    pool: &Arc<Pool>,
+    task: Option<&Arc<Task>>,
+    input: &str,
+    confirmed: bool,
+) -> Result<String> {
+    let active = || {
+        task.filter(|_| pool.board.view().busy)
+            .context("no active task")
+    };
+    let (cmd, args) = split(input);
+    let view = pool.board.view();
+    let response = match cmd {
+        "lsp" => {
+            let lsp = &pool.lsp;
+            let status = lsp.status().await;
+            if matches!(
+                status.state,
+                RustLspState::Connected | RustLspState::Connecting
+            ) {
+                return Ok(view.lsp);
+            }
+            lsp.start_at_launch(
+                status.command,
+                Ok(status.root.context("missing mesh analyzer root")?),
+            )
+            .await;
+            Ok("Connecting Rust Analyzer".into())
+        }
+        "pause" | "resume" => {
+            let task = active()?;
+            let mut applied = false;
+            pool.board.update(|v| {
+                if v.busy && !task.ctrl.cancel.is_cancelled() {
+                    if v.paused == (cmd == "pause") {
+                        return;
+                    }
+                    v.paused = cmd == "pause";
+                    applied = true;
+                }
+            });
+            ensure!(
+                applied,
+                "task already in requested state, ended or cancelling"
+            );
+            Ok(if cmd == "pause" {
+                "Pause requested"
+            } else {
+                "Resumed"
+            }
+            .into())
+        }
+        "guide" => {
+            let (id, text) = split(args);
+            let id = if id == "all" { 0 } else { slot(id)? };
+            ensure!(!text.is_empty(), "use /mesh guide <worker|all> <message>");
+            let task = active()?;
+            task.ctrl.check()?;
+            ensure!(
+                id == 0 || !matches!(view.workers[id - 1].status, Status::Ready | Status::Stopped),
+                "worker already finished. Use /mesh guide all <message> for Primary integration"
+            );
+            let resumed = task.ctrl.guide(id, text);
+            let action = if resumed { "Task resumed. " } else { "" };
+            Ok(if id == 0 {
+                format!(
+                    "{action}Guidance queued for all workers. Retry blocked assignments if needed."
+                )
+            } else {
+                format!("{action}Guidance queued for {id:02}. Retry if blocked.")
+            })
+        }
+        "allow" => {
+            let task = active()?;
+            ensure!(
+                confirmed
+                    || confirm(&format!(
+                        "Allow mesh edits to previously modified {}?",
+                        clean(args, 150)
+                    )),
+                "permission unchanged"
+            );
+            task.work.allow(args).await?;
+            Ok("Edit authorized for this task. Retry the blocked worker.".into())
+        }
+        "cancel" => {
+            active()?.ctrl.stop();
+            Ok("Cancelling after active tools finish. Applied edits are preserved.".into())
+        }
+        "retry" => {
+            let ids = if args.is_empty() {
+                view.workers
+                    .iter()
+                    .filter(|w| matches!(w.status, Status::Disconnected | Status::Blocked))
+                    .map(|w| w.slot)
+                    .collect()
+            } else {
+                vec![slot(args)?]
+            };
+            if view.paused
+                && (ids.is_empty()
+                    || !args.is_empty()
+                        && !matches!(
+                            view.workers[ids[0] - 1].status,
+                            Status::Disconnected | Status::Blocked
+                        ))
+            {
+                ensure!(active()?.ctrl.resume(), "task already resumed or ended");
+                active()?.note(0, &format!("Control applied • retry {args} (resumed)"));
+                return Ok(
+                    "Task resumed. Active work continues without a duplicate dispatch.".into(),
+                );
+            }
+            ensure!(!ids.is_empty(), "no disconnected or blocked workers");
+            for id in ids {
+                let row = &view.workers[id - 1];
+                if row.status == Status::Disconnected {
+                    pool.launch(id).await?;
+                } else {
+                    ensure!(
+                        row.status == Status::Blocked && view.busy,
+                        "worker {id} is already online"
+                    )
+                }
+                if view.busy && row.assignment.is_some() {
+                    active()?
+                        .ctrl
+                        .recover
+                        .try_send(Recovery::Retry(id))
+                        .context("retry queue unavailable")?;
+                }
+            }
+            let resumed = task.is_some_and(|t| t.ctrl.resume());
+            Ok(if resumed {
+                "Retry requested. Task resumed."
+            } else {
+                "Retry requested"
+            }
+            .into())
+        }
+        "reassign" => {
+            let (from, to) = split(args);
+            let (from, to) = (slot(from)?, slot(to)?);
+            ensure!(!view.paused || matches!(view.workers[from-1].status,Status::Blocked | Status::Disconnected), "worker still owns a live assignment. Use /mesh resume or /mesh guide {from} <message>");
+            ensure!(
+                matches!(
+                    view.workers[from - 1].status,
+                    Status::Blocked | Status::Disconnected
+                ) && matches!(view.workers[to - 1].status, Status::Ready | Status::Idle),
+                "choose a blocked worker and an idle or ready replacement"
+            );
+            ensure!(
+                confirmed || confirm("Reassign this task and its write scope?"),
+                "assignment unchanged"
+            );
+            active()?
+                .ctrl
+                .recover
+                .try_send(Recovery::Reassign { from, to })
+                .context("handoff queue unavailable")?;
+            let suffix = if active()?.ctrl.resume() {
+                " Task resumed."
+            } else {
+                ""
+            };
+            Ok(format!(
+                "Requested handoff from {from:02} to {to:02}.{suffix}"
+            ))
+        }
+        _ => bail!("unknown mesh control. Use /help"),
+    };
+    if response.is_ok() {
+        if let Some(task) = task {
+            let target = match cmd {
+                "guide" | "retry" | "reassign" => split(args).0,
+                _ => "",
+            };
+            task.note(0, &format!("Control applied • {cmd} {target}"));
+        }
+    }
+    response
 }
 
 impl Session {
@@ -147,8 +335,6 @@ impl Session {
         Ok(Self {
             pool,
             job: None,
-            lsp_root,
-            lsp_command,
             own_lsp: !connected,
             initial,
             chat: Chat::new(),
@@ -195,7 +381,7 @@ impl Session {
         let join = tokio::spawn(crate::stdio::QUIET.scope((), task.clone().run(settings.clone())));
         self.job = Some((task, join));
         println!(
-            "Primary • task started • /dash for progress and controls, or ask Primary a question"
+            "Primary • task started • /dash for progress and controls, or ask Primary a question • /control in a second terminal"
         );
         Ok(())
     }
@@ -232,113 +418,7 @@ impl Session {
     }
 
     async fn control(&self, input: &str, confirmed: bool) -> Result<String> {
-        let (cmd, args) = split(input);
-        let view = self.pool.board.view();
-        match cmd {
-            "lsp" => {
-                let lsp = &self.pool.lsp;
-                if matches!(
-                    lsp.status().await.state,
-                    RustLspState::Connected | RustLspState::Connecting
-                ) {
-                    return Ok(view.lsp);
-                }
-                lsp.start_at_launch(self.lsp_command.clone(), Ok(self.lsp_root.clone()))
-                    .await;
-                Ok("Connecting Rust Analyzer".into())
-            }
-            "pause" | "resume" => {
-                self.active()?.ctrl.check()?;
-                self.pool.board.update(|v| v.paused = cmd == "pause");
-                Ok(if cmd == "pause" {
-                    "Pause requested"
-                } else {
-                    "Resumed"
-                }
-                .into())
-            }
-            "guide" => {
-                let (id, text) = split(args);
-                let id = if id == "all" { 0 } else { slot(id)? };
-                ensure!(!text.is_empty(), "use /mesh guide <worker|all> <message>");
-                self.active()?.ctrl.guide(id, text);
-                Ok(if id == 0 {
-                    "Guidance queued for all workers. Retry blocked assignments if needed.".into()
-                } else {
-                    format!("Guidance queued for {id:02}. Retry if blocked.")
-                })
-            }
-            "allow" => {
-                let task = self.active()?;
-                ensure!(
-                    confirmed
-                        || confirm(&format!(
-                            "Allow mesh edits to previously modified {}?",
-                            clean(args, 150)
-                        )),
-                    "permission unchanged"
-                );
-                task.work.allow(args).await?;
-                Ok("Edit authorized for this task. Retry the blocked worker.".into())
-            }
-            "cancel" => {
-                self.active()?.ctrl.stop();
-                Ok("Cancelling after active tools finish. Applied edits are preserved.".into())
-            }
-            "retry" => {
-                let ids = if args.is_empty() {
-                    view.workers
-                        .iter()
-                        .filter(|w| matches!(w.status, Status::Disconnected | Status::Blocked))
-                        .map(|w| w.slot)
-                        .collect()
-                } else {
-                    vec![slot(args)?]
-                };
-                ensure!(!ids.is_empty(), "no disconnected or blocked workers");
-                for id in ids {
-                    let row = &view.workers[id - 1];
-                    if row.status == Status::Disconnected {
-                        self.pool.launch(id).await?;
-                    } else {
-                        ensure!(
-                            row.status == Status::Blocked && view.busy,
-                            "worker {id} is already online"
-                        )
-                    }
-                    if view.busy && row.assignment.is_some() {
-                        self.active()?
-                            .ctrl
-                            .recover
-                            .try_send(Recovery::Retry(id))
-                            .context("retry queue unavailable")?;
-                    }
-                }
-                Ok("Retry requested".into())
-            }
-            "reassign" => {
-                let (from, to) = split(args);
-                let (from, to) = (slot(from)?, slot(to)?);
-                ensure!(
-                    matches!(
-                        view.workers[from - 1].status,
-                        Status::Blocked | Status::Disconnected
-                    ) && matches!(view.workers[to - 1].status, Status::Ready | Status::Idle),
-                    "choose a blocked worker and an idle or ready replacement"
-                );
-                ensure!(
-                    confirmed || confirm("Reassign this task and its write scope?"),
-                    "assignment unchanged"
-                );
-                self.active()?
-                    .ctrl
-                    .recover
-                    .try_send(Recovery::Reassign { from, to })
-                    .context("handoff queue unavailable")?;
-                Ok(format!("Requested handoff from {from:02} to {to:02}"))
-            }
-            _ => bail!("unknown mesh control. Use /help"),
-        }
+        control(&self.pool, self.active().ok(), input, confirmed).await
     }
 
     async fn dashboard(&self) -> Result<bool> {

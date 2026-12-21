@@ -738,6 +738,15 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Return a materializable tree only if it represents the entire snapshot.
+    #[cfg(unix)]
+    pub fn checkout_tree(&self) -> Result<&str> {
+        if !self.nested.is_empty() {
+            bail!("isolated test previews are unavailable for nested Git repositories");
+        }
+        Ok(&self.tree)
+    }
+
     /// Paths changed in the outer checkout. A nested repository changing
     /// independently cannot be attributed to a mesh write.
     pub async fn changed_paths(&self, later: &Self) -> Result<Vec<PathBuf>> {

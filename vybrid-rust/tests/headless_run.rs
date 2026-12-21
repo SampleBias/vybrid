@@ -93,6 +93,8 @@ mod tests {{
 }
 
 enum Reply {
+    Length(&'static str),
+    Deferred(Arc<std::sync::atomic::AtomicBool>, &'static str),
     Text(&'static str),
     Tool(&'static str, Value),
     /// Hold the request open for this long, then drop it without an answer.
@@ -151,10 +153,14 @@ impl Provider {
                 seen.lock().unwrap().push((agent, request));
                 let (status, content_type, body) = match reply {
                     Some(Reply::Stall(time)) => {
-                        std::thread::sleep(time);
+                        // Other mesh slots must still be able to reach the provider.
+                        std::thread::spawn(move || {
+                            std::thread::sleep(time);
+                            drop(stream);
+                        });
                         continue;
                     }
-                    Some(reply) => ("200 OK", "text/event-stream", sse(&reply, number)),
+                    Some(ref reply) => ("200 OK", "text/event-stream", sse(reply, number)),
                     None => (
                         "400 Bad Request",
                         "application/json",
@@ -162,13 +168,29 @@ impl Provider {
                             .to_string(),
                     ),
                 };
-                let _ = stream.write_all(
+                let mut write = move || {
+                    let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
                     .as_bytes(),
                 );
+                };
+                if let Some(Reply::Deferred(release, _)) = reply {
+                    std::thread::spawn(move || {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(8);
+                        while !release.load(std::sync::atomic::Ordering::Relaxed)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        write();
+                    });
+                } else {
+                    write();
+                }
             }
         });
         Self { base_url, requests }
@@ -211,7 +233,8 @@ fn read_json_request(stream: &mut TcpStream) -> Option<Value> {
 
 fn sse(reply: &Reply, number: usize) -> String {
     let (delta, finish) = match reply {
-        Reply::Text(text) => (json!({"content": text}), "stop"),
+        Reply::Length(text) => (json!({"content": text}), "length"),
+        Reply::Text(text) | Reply::Deferred(_, text) => (json!({"content": text}), "stop"),
         Reply::Tool(name, arguments) => (
             json!({"tool_calls": [{
                 "index": 0,

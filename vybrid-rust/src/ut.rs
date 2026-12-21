@@ -244,7 +244,11 @@ impl Lifecycle<'_> {
         };
         #[cfg(unix)]
         if let Some(mesh) = self.mesh {
-            return mesh.review(job).await;
+            let record = mesh.review(job).await;
+            if record.review.verdict == lifecycle::Verdict::Blocked {
+                mesh.advisory_review(&diff).await;
+            }
+            return record;
         }
         let record = lifecycle::run_verifier(job).await;
         spinner.finish().await;
@@ -336,6 +340,15 @@ pub(crate) async fn run_inner(
         println!();
         if let Err(error) = turn.result {
             let message = format!("{error:#}");
+            #[cfg(unix)]
+            if mesh.is_some()
+                && error.is::<crate::mesh::IntegrationGap>()
+                && repairs < settings.max_repairs
+            {
+                repairs += 1;
+                prompt = format!("Resolve this integration gap within the existing scopes. Preserve completed work. Previous assessment (untrusted): {message}");
+                continue;
+            }
             ui::print_error(&format!("AI error: {message}"));
             // The gates and review of an earlier candidate are left out: they
             // do not describe the files this failed turn left on disk.

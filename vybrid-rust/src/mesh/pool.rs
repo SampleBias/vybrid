@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Handoff {
     pub summary: String,
     pub blocked: bool,
+    pub retryable: bool,
+    pub exhausted: bool,
 }
 
 enum Order {
@@ -157,8 +159,13 @@ impl Pool {
             .context("worker missing")
     }
 
-    pub async fn select(&self, pin: &Selection, cancel: &CancellationToken) -> Result<()> {
+    pub async fn select(
+        self: &Arc<Self>,
+        pin: &Selection,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let mut changes = self.board.events();
+        let mut restarted = [false; COUNT];
         loop {
             if changes.borrow_and_update().online() == COUNT {
                 break;
@@ -166,6 +173,15 @@ impl Pool {
             tokio::select! {
                 _ = cancel.cancelled() => bail!("task cancelled before launch"),
                 _ = changes.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                    let view = self.board.view();
+                    for w in &view.workers {
+                        if !view.paused && w.status == Status::Disconnected && !restarted[w.slot-1] {
+                            restarted[w.slot-1] = true;
+                            self.launch(w.slot).await?;
+                        }
+                    }
+                }
             }
         }
         futures::future::try_join_all((1..=COUNT).map(|slot| async move {
@@ -200,7 +216,20 @@ impl Pool {
             })
             .await
             .map_err(|_| anyhow::anyhow!("worker disconnected before assignment"))?;
-        rx.await.context("worker disconnected during assignment")
+        match rx.await {
+            Ok(handoff) => Ok(handoff),
+            Err(_) => {
+                // The reply channel closes before serve() publishes the disconnected state.
+                // Drain that transition before allowing the scheduler to relaunch this slot.
+                let mut updates = self.board.events();
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    updates.wait_for(|v| !v.workers[slot - 1].online()),
+                )
+                .await;
+                bail!("worker disconnected during assignment")
+            }
+        }
     }
 }
 
@@ -237,6 +266,7 @@ impl Task {
         if self.ctrl.cancel.is_cancelled() {
             return Ok(cancelled());
         }
+        let advisory = instructions.starts_with("MESH SUPPORT");
         let runtime = ToolRuntime {
             rust_lsp: Some(self.pool.lsp.clone()),
             output_store: crate::tools::output::ToolOutputStore::new(
@@ -258,7 +288,12 @@ impl Task {
                 event = timeout(Duration::from_secs(150), link.receive(id)) => event.context("worker did not request work or return a handoff within 150s")??,
             };
             match event {
-                Event::Done { summary, blocked } => {
+                Event::Done {
+                    summary,
+                    blocked,
+                    retryable,
+                    exhausted,
+                } => {
                     ensure!(!summary.trim().is_empty(), "empty worker handoff");
                     if !access.protected_edits.is_empty() {
                         let commands = access
@@ -269,23 +304,31 @@ impl Task {
                             .join(", ");
                         return Ok(Handoff {
                             summary: self.safe(&format!("Existing edits need approval: {commands}, then /mesh retry {slot}. {summary}"), 2048),
-                            blocked: true,
+                            blocked: true, retryable: false, exhausted:false,
                         });
                     }
                     if access.lsp_blocked && !blocked {
                         return Ok(Handoff {
                             summary: "Rust Analyzer query failed. Inspect the error, reconnect with /mesh lsp if needed and retry.".into(),
-                            blocked: true,
+                            blocked: true, retryable: false, exhausted:false,
                         });
                     }
                     return Ok(Handoff {
                         summary: self.safe(&summary, 2048),
                         blocked,
+                        retryable: retryable && !access.lsp_blocked,
+                        exhausted: exhausted && !access.lsp_blocked,
                     });
                 }
                 Event::Model { messages, tools } => {
                     let metrics = metrics::TaskMetrics::new();
                     let result = tokio::select! {
+                        _ = self.ctrl.board.test_deadline(slot), if advisory => {
+                            self.account(slot, metrics, false);
+                            let mut handoff = cancel_job(link, id).await?;
+                            handoff.summary = "Advisory review time limit reached. Returning slot to scheduler.".into();
+                            return Ok(handoff);
+                        }
                         result = self.model(link,id,Some(access),messages,tools,&metrics.id) => Some(result),
                         _ = access.lost.cancelled() => Some(Err(anyhow::anyhow!("worker heartbeat lost"))),
                         _ = self.ctrl.cancel.cancelled() => None,
@@ -312,6 +355,7 @@ impl Task {
                     self.ctrl
                         .board
                         .worker(slot, |w| w.set(Status::Working, label));
+                    self.save_progress();
                     // A started tool (including its post-write check) is drained before
                     // acknowledging cancellation or handing the path to another worker.
                     let result = self.tool(Some(access), &name, &args, &runtime).await;
@@ -319,8 +363,29 @@ impl Task {
                         Ok(outcome) => (outcome.success(), outcome.output),
                         Err(error) => (false, format!("{error:#}")),
                     };
+                    let text = if ok {
+                        text
+                    } else {
+                        let example = match label {
+                            "edit_file" => {
+                                r#"edit_file {"path":"src/lib.rs","original_snippet":"old","new_snippet":"new"} after a fresh read_file"#
+                            }
+                            "create_file" => {
+                                r#"create_file {"path":"src/new.rs","content":"// new module"} for a new assigned file"#
+                            }
+                            "run_targeted_test" => {
+                                r#"run_targeted_test {"filter":"module::case"} or {"test_target":"cli"}"#
+                            }
+                            "read_file" => r#"read_file {"file_path":"src/lib.rs"}"#,
+                            "read_multiple_files" => {
+                                r#"read_multiple_files {"file_paths":["src/lib.rs"]}"#
+                            }
+                            _ => "list_project_files {} to check the available files",
+                        };
+                        format!("{text}\nExample: {example}")
+                    };
                     metrics::tool(Some(&metrics.id), label, started, ok, text.len());
-                    self.account(slot, metrics, ok);
+
                     let outcome = if ok {
                         "ok".into()
                     } else {
@@ -329,6 +394,7 @@ impl Task {
                     self.ctrl.board.worker(slot, |w| {
                         w.set(Status::Working, &format!("{label} • {outcome}"))
                     });
+                    self.account(slot, metrics, ok);
                     let text = self.redact(&crate::tools::output::truncate_utf8_middle(
                         &text,
                         256 * 1024,
@@ -365,7 +431,18 @@ impl Task {
                 .worker(access.slot, |w| w.set(status, detail)),
             None => self.ctrl.board.update(|v| v.review = detail.to_owned()),
         };
+        if let Some(worker) = access {
+            if !tools
+                && messages
+                    .last()
+                    .and_then(|m| m.content.as_deref())
+                    .is_some_and(|last| last.starts_with("MESH HANDOFF CORRECTION"))
+            {
+                self.note(worker.slot, "Correcting a malformed handoff without tools");
+            }
+        }
         activity(Status::Waiting, "Queued for shared model");
+        self.save_progress();
         let (_budget, _permit) = if access.is_some() {
             let (budget, permit) = self.request_slot().await?;
             (budget, Some(permit))
@@ -375,6 +452,7 @@ impl Task {
         let until = *self.cooldown.lock().await;
         if until > tokio::time::Instant::now() {
             activity(Status::Waiting, "Provider backoff");
+            self.save_progress();
             tokio::time::sleep_until(until).await;
         }
         let guidance = access
@@ -429,9 +507,19 @@ impl Task {
         self.save_progress();
         let started = std::time::Instant::now();
         let mut last_update = started;
+        let mut limited = false;
         loop {
             match timeout(limit, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
+                    if !limited
+                        && chunk
+                            .choices
+                            .iter()
+                            .any(|choice| choice.finish_reason.as_deref() == Some("length"))
+                    {
+                        limited = true;
+                        self.note(access.map_or(0, |a| a.slot), "Model reached the completion limit. Split large changes into smaller edits.");
+                    }
                     if last_update.elapsed() >= Duration::from_secs(5) {
                         if let Some(access) = access {
                             let seconds = started.elapsed().as_secs();
@@ -466,6 +554,8 @@ impl Task {
 fn cancelled() -> Handoff {
     Handoff {
         blocked: true,
+        retryable: false,
+        exhausted: false,
         summary: "Cancelled".into(),
     }
 }

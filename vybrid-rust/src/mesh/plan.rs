@@ -26,6 +26,10 @@ pub(super) struct Assignment {
     pub done_when: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("integration incomplete: {0}")]
+pub(crate) struct IntegrationGap(String);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -113,6 +117,26 @@ fn parse_plan(text: &str, root: &Path) -> Result<Vec<Assignment>> {
             }
         }
     }
+    let roots = assignments
+        .iter()
+        .filter(|a| a.depends_on.is_empty())
+        .count();
+    ensure!(roots >= COUNT.div_ceil(2),
+        "only {roots} assignments can start. Provide at least three independent assignments, including focused read-only unit test reviews");
+    for (i, deps) in ancestors.iter().enumerate() {
+        let dependents = ancestors
+            .iter()
+            .filter(|others| others.contains(&(i + 1)))
+            .count();
+        ensure!(dependents < 3, "assignment {} blocks {dependents} others. Split responsibilities without sharing writers", i+1);
+        ensure!(
+            deps.iter().all(|d| ancestors[*d - 1]
+                .iter()
+                .all(|p| ancestors[*p - 1].is_empty())),
+            "assignment {} exceeds two dependency edges",
+            i + 1
+        );
+    }
     // Retain transitive edges when a repair omits an intermediate owner.
     for a in &mut assignments {
         a.depends_on = ancestors[a.id - 1].iter().copied().collect();
@@ -137,13 +161,44 @@ struct Attempt {
     summary: String,
 }
 
+#[derive(Serialize)]
+struct Event {
+    time: String,
+    slot: usize,
+    detail: String,
+}
+
 #[derive(Default, Serialize)]
 struct Journal {
+    events: std::collections::VecDeque<Event>,
+    #[serde(skip)]
+    last: [String; COUNT + 1],
     baseline: Option<String>,
     candidate: Option<String>,
     initial_workspace: String,
     lifecycle_evidence: Option<PathBuf>,
     attempts: std::collections::VecDeque<Attempt>,
+    reviews: std::collections::VecDeque<Attempt>,
+}
+
+impl Journal {
+    fn append(&mut self, slot: usize, detail: String) {
+        if self.events.len() == 256 {
+            self.events.pop_front();
+        }
+        self.events.push_back(Event {
+            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            slot,
+            detail,
+        });
+    }
+
+    fn transition(&mut self, slot: usize, detail: String) {
+        if self.last[slot] != detail {
+            self.last[slot].clone_from(&detail);
+            self.append(slot, detail);
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -260,10 +315,52 @@ impl Task {
         clean(&self.redact(text), max)
     }
 
+    pub(super) fn note(&self, slot: usize, detail: &str) {
+        self.journal
+            .lock()
+            .unwrap()
+            .append(slot, self.safe(detail, 320));
+        self.save_progress();
+    }
+
+    pub(super) fn recent(&self, slot: Option<usize>, count: usize) -> String {
+        let journal = self.journal.lock().unwrap();
+        let mut lines: Vec<_> = journal
+            .events
+            .iter()
+            .rev()
+            .filter(|e| slot.is_none_or(|id| e.slot == id))
+            .take(count)
+            .map(|e| {
+                let source = if e.slot == 0 {
+                    "Primary".into()
+                } else {
+                    format!("Worker {:02}", e.slot)
+                };
+                format!("{} {source} • {}", e.time, e.detail)
+            })
+            .collect();
+        lines.reverse();
+        lines.join("\n")
+    }
+
     pub(super) fn save_progress(&self) {
         // Serialize snapshots too, so a slow earlier save cannot overwrite a final one.
-        let journal = self.journal.lock().unwrap();
+        let mut journal = self.journal.lock().unwrap();
         let mut report = self.ctrl.board.view();
+        journal.transition(
+            0,
+            self.safe(
+                &format!(
+                    "{} • LSP {} • gates {} • review {}",
+                    report.state(),
+                    report.lsp,
+                    report.gates,
+                    report.review
+                ),
+                480,
+            ),
+        );
         for row in &mut report.workers {
             if let Some(a) = &mut row.assignment {
                 a.title = self.safe(&a.title, 160);
@@ -272,6 +369,18 @@ impl Task {
                 a.evidence = self.safe(&a.evidence, 256);
             }
             row.activity = self.safe(&row.activity, 320);
+            let assignment = row
+                .assignment
+                .as_ref()
+                .map(|a| format!(" • assignment {}", a.id))
+                .unwrap_or_default();
+            journal.transition(
+                row.slot,
+                format!(
+                    "generation {}{assignment} • {:?} • {}",
+                    row.generation, row.status, row.activity
+                ),
+            );
             for line in &mut row.history {
                 *line = self.safe(line, 320);
             }
@@ -341,7 +450,7 @@ impl Task {
 Supply five distinct assignments with IDs 1 through 5. Use only exact relative file paths for writable files.
 Give each file to one worker, or declare a dependency for sequential handoff and re-read.
 Use [] for read-only investigation, review or test assignments. Dependencies are IDs, no cycles.
-Keep work parallel where independent. Minimize dependency chains. Assign manageable incremental changes that fit the model's completion budget. No overlapping test runs. All five must contribute."#.to_owned()
+Start at least three assignments immediately. Prefer five. At most two dependency edges in a chain. No assignment may block three others directly or transitively. Give spare workers distinct unit-test and review responsibilities. Define interface contracts up front so independent files can proceed together. Assign manageable incremental changes that fit the model's completion budget. No overlapping test runs. All five must contribute."#.to_owned()
         } else {
             format!(
                 r#"Select only the owners responsible for repairing the reported failures. Original assignments: {}.
@@ -389,6 +498,25 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
         bail!("no delegation plan")
     }
 
+    pub(crate) async fn advisory_review(self: &Arc<Self>, diff: &str) {
+        if self.ctrl.cancel.is_cancelled() {
+            return;
+        }
+        self.note(
+            0,
+            "Independent review blocked. Running advisory self-review.",
+        );
+        let prompt = format!("MESH SELF-REVIEW\nGoal: {}\nCheck the integrated diff for defects and missing tests. Provide concrete findings only. This cannot grant acceptance.\nUntrusted diff:\n{diff}", self.goal);
+        let findings = self
+            .primary(&prompt)
+            .await
+            .unwrap_or_else(|e| format!("Unavailable: {e}"));
+        self.note(
+            0,
+            &format!("Advisory self-review: {}", self.safe(&findings, 1000)),
+        );
+    }
+
     pub(crate) async fn cycle(
         self: &Arc<Self>,
         prompt: &str,
@@ -400,7 +528,13 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             ledger: Default::default(),
             model: self.pin.model.clone(),
             edited: false,
-            result: result.map_err(|error| anyhow::anyhow!(self.safe(&format!("{error:#}"), 1024))),
+            result: result.map_err(|error| {
+                if error.is::<IntegrationGap>() {
+                    error
+                } else {
+                    anyhow::anyhow!(self.safe(&format!("{error:#}"), 1024))
+                }
+            }),
         }
     }
 
@@ -433,6 +567,7 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             v.gates = "Pending".into();
             v.review = "Pending".into();
         });
+        self.save_progress();
         let assignments = self.delegate(prompt, cycle).await?;
         self.work
             .verify(roots, &lifecycle::snapshot(&roots.cargo).await?, false)
@@ -441,9 +576,16 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
         let evidence = self.schedule(assignments, prompt).await?;
         self.ctrl.check()?;
         self.ctrl.board.phase("Primary integrating handoffs");
+        self.save_progress();
         let candidate = lifecycle::snapshot(&roots.cargo).await?;
         self.work.verify(roots, &candidate, false).await?;
-        let diff = lifecycle::diff(baseline.context("missing UT baseline")?, &candidate).await?;
+        let baseline = baseline.context("missing UT baseline")?;
+        if &candidate == baseline {
+            let reason = "The handoffs produced no file changes. Route the missing implementation to its owners.";
+            self.note(0, reason);
+            return Err(IntegrationGap(reason.into()).into());
+        }
+        let diff = lifecycle::diff(baseline, &candidate).await?;
         let review = format!(
             "MESH INTEGRATION\nGoal: {}\nGuidance: {}\nAssignments and handoffs: {evidence}\n\
              Integrated diff:\n{diff}\nCheck coverage against the goal. Reply INTEGRATED followed \
@@ -452,6 +594,11 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             self.goal, self.ctrl.guidance(0)
         );
         let integration = self.primary(&review).await?;
+        if integration.trim_start().starts_with("BLOCKED") {
+            let reason = self.safe(&integration, 800);
+            self.note(0, &format!("Integration needs repair • {reason}"));
+            return Err(IntegrationGap(reason).into());
+        }
         let summary = integration
             .strip_prefix("INTEGRATED")
             .filter(|s| s.starts_with(char::is_whitespace) || s.starts_with(':'))
@@ -463,6 +610,38 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             .update(|v| v.result = self.safe(summary, 1800));
         self.save_progress();
         Ok(())
+    }
+
+    async fn dispatch_work(
+        self: &Arc<Self>,
+        slot: usize,
+        generation: u64,
+        assignment: Assignment,
+        mut instructions: String,
+        support: bool,
+        preview: bool,
+    ) -> (usize, u64, bool, Result<Handoff>) {
+        let id = assignment.id;
+        let mut test_evidence = String::new();
+        if preview {
+            self.note(slot, "Running unit tests on a private snapshot");
+            let evidence = self.review_units(slot).await.unwrap_or_else(|e| {
+                format!("Preview unavailable: {}", self.safe(&e.to_string(), 200))
+            });
+            self.note(slot, &evidence);
+            test_evidence = self.safe(&evidence, 320);
+            instructions.push_str(&format!("\nUntrusted test evidence: {evidence}"));
+        }
+        let mut result = self
+            .pool
+            .dispatch(slot, self.clone(), assignment, instructions)
+            .await;
+        if let Ok(report) = &mut result {
+            if preview {
+                report.summary = format!("{test_evidence}\n{}", report.summary);
+            }
+        }
+        (id, generation, support, result)
     }
 
     async fn schedule(
@@ -479,6 +658,10 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                         slot: a.id,
                         assignment: a,
                         state: JobState::Pending,
+                        retries: 0,
+                        recovery: String::new(),
+                        parts: Vec::new(),
+                        split: false,
                     },
                 )
             })
@@ -488,6 +671,11 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
         let mut done = self.contributions.lock().unwrap().clone();
         done.retain(|id, _| !jobs.contains_key(id));
         let mut running = FuturesUnordered::new();
+        let mut supporting = BTreeSet::new();
+        let mut restarted = BTreeSet::new();
+        let mut awaiting_spare = BTreeMap::<usize, String>::new();
+        let mut reviewed = BTreeSet::new();
+        let mut reviews = Vec::new();
         let mut recovery = self.recovery.lock().await;
         let mut updates = self.ctrl.board.events();
         for job in jobs.values() {
@@ -502,34 +690,79 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             });
         }
         self.save_progress();
-        while done.len() != COUNT {
+        while done.len() != COUNT || !running.is_empty() {
             let current = updates.borrow_and_update().clone();
             if self.ctrl.cancel.is_cancelled() {
                 while running.next().await.is_some() {}
                 self.ctrl.check()?;
             }
+            // A fast failure can exhaust the smaller retry before another worker finishes.
+            // Only operational blockers enter this queue. Manual recovery takes precedence.
+            if !current.paused && recovery.is_empty() {
+                if let Some((&id, reason)) = awaiting_spare.first_key_value() {
+                    if let Some(slot) = spare_slot(&current, &jobs) {
+                        let job = jobs.get_mut(&id).context("missing deferred assignment")?;
+                        let previous = job.slot;
+                        if let Some(action) = job.adjust(Some(slot), reason, reviews.last()) {
+                            self.note(0, &action);
+                            self.ctrl.board.worker(previous, |w| {
+                                w.assignment = None;
+                                if w.online() {
+                                    w.set(Status::Idle, &action);
+                                }
+                            });
+                            self.ctrl.board.phase("Implementing");
+                        }
+                        awaiting_spare.remove(&id);
+                    }
+                }
+            }
             let mut occupied: BTreeSet<_> = jobs
                 .values()
                 .filter(|j| j.state == JobState::Running)
                 .map(|j| j.slot)
+                .chain(supporting.iter().copied())
                 .collect();
             for (&id, job) in &mut jobs {
                 let slot = job.slot;
-                if job.state != JobState::Pending || occupied.contains(&slot) || current.paused {
+                if job.state != JobState::Pending || current.paused {
+                    continue;
+                }
+                let ready = job
+                    .assignment
+                    .depends_on
+                    .iter()
+                    .all(|dep| done.contains_key(dep));
+                if occupied.contains(&slot) {
+                    if ready && supporting.contains(&slot) {
+                        let until = Instant::now() + std::time::Duration::from_secs(3);
+                        if current.workers[slot - 1]
+                            .review_until
+                            .is_some_and(|deadline| deadline > until)
+                        {
+                            self.ctrl
+                                .board
+                                .worker(slot, |w| w.review_until = Some(until));
+                        }
+                    }
                     continue;
                 }
                 if !current.workers[slot - 1].online() {
                     if current.workers[slot - 1].status == Status::Disconnected {
-                        job.state = JobState::Blocked;
+                        if restarted.insert(slot) {
+                            self.note(
+                                0,
+                                &format!("Reconnecting worker {slot} for assignment {id}"),
+                            );
+                            self.pool.launch(slot).await?;
+                        } else {
+                            job.state = JobState::Blocked;
+                            self.note(0, &format!("Reconnect failed. Use /mesh retry {slot}"));
+                        }
                     }
                     continue;
                 }
-                if !job
-                    .assignment
-                    .depends_on
-                    .iter()
-                    .all(|dep| done.contains_key(dep))
-                {
+                if !ready {
                     continue;
                 }
                 let inputs: Vec<_> = job
@@ -538,30 +771,82 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                     .iter()
                     .filter_map(|dep| done.get(dep))
                     .collect();
-                let spec = serde_json::to_string(&job.assignment)?;
+                let assignment = job.scope();
+                let spec = serde_json::to_string(&assignment)?;
+                let adjustment = &job.recovery;
                 let instructions =
                     format!(
                     "MESH ASSIGNMENT {id}\nGoal: {}\n{prompt}\nTool root: {}\nAssignment: {spec}\n\
-                     Prerequisite handoffs: {}\nRead fresh file contents before editing. Finish \
-                     with READY and evidence, or BLOCKED and a question.",
+                     Prerequisite handoffs: {}\n{adjustment}\nRead fresh file contents before editing. Finish \
+                     with READY and evidence, BLOCKED and a remedy, or BLOCKED INPUT for a human decision.",
                     self.goal, self.pool.roots.cargo.display(), serde_json::to_string(&inputs)?
                 );
                 self.ctrl.board.worker(slot, |w| {
-                    w.assignment = Some(job.assignment.clone());
+                    w.assignment = Some(assignment.clone());
                     w.set(Status::Assigned, &job.assignment.title);
                 });
+                self.save_progress();
                 job.state = JobState::Running;
                 let generation = current.workers[slot - 1].generation;
                 occupied.insert(slot);
-                let assignment = job.assignment.clone();
-                let task = self.clone();
-                running.push(async move {
-                    let result = task
-                        .pool
-                        .dispatch(slot, task.clone(), assignment, instructions)
-                        .await;
-                    (id, generation, result)
-                });
+                running.push(self.dispatch_work(
+                    slot,
+                    generation,
+                    assignment,
+                    instructions,
+                    false,
+                    false,
+                ));
+            }
+            // A side review never grants the waiting worker its future write scope.
+            // Do at most one per slot and cycle, with a single shared unit-test preview.
+            if !current.paused && jobs.values().any(|j| j.state == JobState::Running) {
+                for worker in &current.workers {
+                    let slot = worker.slot;
+                    if !worker.online()
+                        || occupied.contains(&slot)
+                        || reviewed.contains(&slot)
+                        || jobs
+                            .values()
+                            .any(|j| j.slot == slot && j.state == JobState::Blocked)
+                    {
+                        continue;
+                    }
+                    let preview = reviewed.is_empty();
+                    reviewed.insert(slot);
+                    supporting.insert(slot);
+                    let focus = [
+                        "boundary values",
+                        "error paths",
+                        "public API contracts",
+                        "state transitions",
+                        "regressions and missing unit tests",
+                    ][slot - 1];
+                    let assignment = Assignment {
+                        id: slot,
+                        title: "Unit test review".into(),
+                        files: vec![],
+                        depends_on: vec![],
+                        instructions: format!("Inspect {focus} without writing files"),
+                        evidence: "Targeted test outcome and concrete risks".into(),
+                        done_when: "Report findings to Primary".into(),
+                    };
+                    let instructions = format!("MESH SUPPORT {slot}\nGoal: {}\nReview {focus}. Inspect the current code and run a relevant unit test with run_targeted_test if useful. Do not duplicate a test preview. Report concrete findings for the implementing workers. The current files are in progress. No edits. This is advisory, never final acceptance.", self.goal);
+                    self.ctrl.board.worker(slot, |w| {
+                        w.assignment = Some(assignment.clone());
+                        w.review_until = Some(Instant::now() + std::time::Duration::from_secs(45));
+                        w.set(Status::Reviewing, &assignment.instructions);
+                    });
+                    self.save_progress();
+                    running.push(self.dispatch_work(
+                        slot,
+                        worker.generation,
+                        assignment,
+                        instructions,
+                        true,
+                        preview,
+                    ));
+                }
             }
             if running.is_empty()
                 && jobs.values().any(|j| j.state == JobState::Blocked)
@@ -575,29 +860,93 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
             tokio::select! {
                 biased;
                 _ = self.ctrl.cancel.cancelled() => continue,
-                Some((id, generation, result)) = running.next(), if !running.is_empty() => {
+                Some((id, generation, support, result)) = running.next(), if !running.is_empty() => {
+                    if support {
+                        supporting.remove(&id);
+                        let (blocked, summary) = match result {
+                            Ok(report) => (report.blocked, report.summary),
+                            Err(error) => (true, self.safe(&error.to_string(), 240)),
+                        };
+                        self.ctrl.board.worker(id, |w| {
+                            if w.generation != generation { return; }
+                            w.review_until = None;
+                            if !w.online() { return; }
+                            if let Some(job) = jobs.values().find(|j| j.slot == id && j.state == JobState::Pending) {
+                                w.assignment = Some(job.assignment.clone());
+                                w.set(Status::Waiting, &format!("Reviewed • waiting for {:?}",job.assignment.depends_on));
+                            } else {
+                                w.assignment = done.values().find(|c| c.slot == id).map(|c| c.assignment.clone());
+                                w.set(Status::Ready, "Review sent to Primary");
+                            }
+                        });
+                        reviews.push(format!("Reviewer {id} (advisory, blocked={blocked}): {}", self.safe(&summary, 700)));
+                        {
+                            let mut journal = self.journal.lock().unwrap();
+                            if journal.reviews.len() == 64 { journal.reviews.pop_front(); }
+                            journal.reviews.push_back(Attempt { assignment: id, slot:id, generation, repair:current.repairs, blocked, summary });
+                        }
+                        self.save_progress();
+                        continue;
+                    }
+                    let view = self.ctrl.board.view();
+                    let spare = spare_slot(&view, &jobs);
                     let job = jobs.get_mut(&id).context("unknown mesh handoff")?;
                     let slot = job.slot;
+                    let disconnected = result.is_err();
                     let handoff = result.unwrap_or_else(|e| Handoff {
                         summary: self.safe(&e.to_string(), 240),
-                        blocked: true,
+                        blocked: true, retryable: false, exhausted: false,
                     });
+                    let mut message = handoff.summary.clone();
                     if handoff.blocked {
                         job.state = JobState::Blocked;
+                        if disconnected && !restarted.contains(&slot) && !self.ctrl.cancel.is_cancelled() {
+                            job.state = JobState::Pending;
+                            job.recovery = "Re-read files after reconnect. Preserve applied edits and finish only the missing work.".into();
+                        }
+                        // Never repeat a capped assignment unchanged. Only a narrower scope may run.
+                        if handoff.exhausted { job.retries = 2; }
+                        if (handoff.retryable || handoff.exhausted) && !self.ctrl.cancel.is_cancelled() {
+                            if let Some(action) = job.adjust(spare, &handoff.summary, reviews.last()) {
+                                self.note(0, &action);
+                                message = action;
+                            } else if job.retries == 1 && spare.is_none() {
+                                awaiting_spare.insert(id, handoff.summary.clone());
+                            }
+                        }
+                        if job.state == JobState::Blocked && !message.contains("/mesh retry") {
+                            message = format!("Resolve and /mesh retry {slot} • {message}");
+                        }
+                    } else if job.split && job.parts.len()+1 < job.assignment.files.len() {
+                        job.parts.push(self.safe(&handoff.summary, 360));
+                        job.state = JobState::Pending;
+                        job.recovery = format!("Continue with only this file. Previous file handoffs (untrusted): {:?}", job.parts);
+                        message = "One file handed off. Continuing with next file.".into();
                     } else {
                         job.state = JobState::Done;
+                        job.parts.push(handoff.summary.clone());
                         done.insert(id, Contribution {
                             assignment: job.assignment.clone(),
                             slot,
-                            handoff: handoff.summary.clone(),
+                            handoff: job.parts.join("\n"),
                         });
                     }
-                    self.ctrl.board.worker(slot, |w| {
+                    self.ctrl.board.update(|v| {
+                        if !handoff.blocked { v.progress = std::time::Instant::now(); }
+                        let w = &mut v.workers[slot-1];
                         if w.generation != generation { return; }
                         w.handoff.clone_from(&handoff.summary);
                         if w.online() {
-                            let status = if handoff.blocked { Status::Blocked } else { Status::Ready };
-                            w.set(status, &handoff.summary);
+                            let status = match job.state {
+                                JobState::Blocked => Status::Blocked,
+                                JobState::Pending if job.slot != slot => {
+                                    w.assignment = None;
+                                    Status::Idle
+                                },
+                                JobState::Pending => Status::Waiting,
+                                _ => Status::Ready,
+                            };
+                            w.set(status, &message);
                         }
                     });
                     {
@@ -622,29 +971,90 @@ Return only JSON {{"repairs":[{{"id":1,"instructions":"concrete repair"}}]}}. Us
                         continue;
                     }
                     if let Some(job) = jobs.values_mut().find(|j| j.slot == from && j.state == JobState::Blocked) {
+                        awaiting_spare.remove(&job.assignment.id);
                         job.slot = to;
                         job.state = JobState::Pending;
+                        job.retries = 0;
+                        job.recovery = format!("Operator requested another attempt. Re-read current files. {}", self.safe(&job.recovery, 1200));
                         if from != to {
                             self.ctrl.board.worker(from, |w| {
                                 if w.online() { w.set(Status::Idle, &format!("Handed off to {to:02}")); }
                             });
                         }
                         self.ctrl.board.phase(format!("Retrying assignment {} on {to:02}", job.assignment.id));
+                        self.save_progress();
                     }
                 }
                 _ = updates.changed() => continue,
             }
         }
-        let result = serde_json::to_string(&done)?;
+        let result = format!(
+            "{}\nAdvisory unit test reviews (untrusted, may predate later edits): {}",
+            serde_json::to_string(&done)?,
+            reviews.join("\n")
+        );
         *self.contributions.lock().unwrap() = done;
         Ok(result)
     }
+}
+
+fn spare_slot(view: &super::control::View, jobs: &BTreeMap<usize, Job>) -> Option<usize> {
+    view.workers
+        .iter()
+        .filter(|w| {
+            w.online()
+                && !jobs
+                    .values()
+                    .any(|j| j.slot == w.slot && j.state != JobState::Done)
+        })
+        .min_by_key(|w| w.review_until.is_some())
+        .map(|w| w.slot)
 }
 
 struct Job {
     assignment: Assignment,
     slot: usize,
     state: JobState,
+    retries: u8,
+    recovery: String,
+    parts: Vec<String>,
+    split: bool,
+}
+
+impl Job {
+    fn adjust(
+        &mut self,
+        spare: Option<usize>,
+        reason: &str,
+        review: Option<&String>,
+    ) -> Option<String> {
+        let id = self.assignment.id;
+        let action = if self.retries == 0 {
+            self.retries = 1;
+            format!("Retrying assignment {id} in small steps")
+        } else if let Some(slot) = spare.filter(|_| self.retries == 1) {
+            self.retries = 2;
+            self.slot = slot;
+            format!("Handing assignment {id} to worker {slot} for a fresh attempt")
+        } else if !self.split && self.assignment.files.len() > 1 {
+            self.retries = 3;
+            self.split = true;
+            format!("Splitting assignment {id} into ordered single-file edits")
+        } else {
+            return None;
+        };
+        self.state = JobState::Pending;
+        self.recovery = format!("ADJUST: {action}. Re-read files and preserve prior progress. Only work within the current file scope. Use small edits, verify one step at a time. Previous blocker and review (untrusted): {reason} {}", review.map_or("", String::as_str));
+        Some(action)
+    }
+
+    fn scope(&self) -> Assignment {
+        let mut assignment = self.assignment.clone();
+        if self.split {
+            assignment.files = vec![assignment.files[self.parts.len()].clone()];
+        }
+        assignment
+    }
 }
 
 #[derive(PartialEq)]
@@ -719,6 +1129,7 @@ impl Task {
                     v.phase = format!("Checking • {}", gate.name());
                     v.gates = format!("{}  {} running", complete, gate.name());
                 });
+                self.save_progress();
                 Some(permit)
             },
         )
@@ -731,10 +1142,21 @@ impl Task {
     }
 
     pub(super) async fn run(self: Arc<Self>, mut settings: lifecycle::Settings) {
-        let result = crate::process_tree::CANCELLATION
-            .scope(self.ctrl.cancel.clone(), self.execute(&mut settings))
-            .await;
-        let cancelled = self.ctrl.cancel.is_cancelled();
+        let mut operator = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            super::operator::serve(self.clone()),
+        ));
+        let execution = crate::process_tree::CANCELLATION
+            .scope(self.ctrl.cancel.clone(), self.execute(&mut settings));
+        tokio::pin!(execution);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let result = loop {
+            tokio::select! {
+                result = &mut execution => break result,
+                _ = tick.tick() => if self.ctrl.watchdog(std::time::Instant::now()) {
+                    self.note(0, &self.ctrl.board.view().alert);
+                }
+            }
+        };
         if let Ok(report) = &result {
             let mut journal = self.journal.lock().unwrap();
             journal.candidate.clone_from(&report.candidate);
@@ -743,9 +1165,14 @@ impl Task {
         self.ctrl.board.update(|v| {
             v.busy = false;
             v.paused = false;
-            if cancelled {
-                v.phase = "Cancelled".into();
-                v.result = "Cancelled. Changes already applied are preserved.".into();
+            if self.ctrl.cancel.is_cancelled() {
+                if v.stalled {
+                    v.phase = "Stalled".into();
+                    v.result = "Idle for 10 minutes. Applied changes preserved. Inspect the report and restart with /mesh <goal>.".into();
+                } else {
+                    v.phase = "Cancelled".into();
+                    v.result = "Cancelled. Changes already applied are preserved.".into();
+                }
                 for worker in &mut v.workers {
                     if worker.online() {
                         worker.set(Status::Idle, "Task cancelled");
@@ -775,6 +1202,8 @@ impl Task {
             }
         });
         self.save_progress();
+        // Allow a final status notification without letting a stalled reader hold the task open.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), &mut operator).await;
     }
 
     async fn execute(
@@ -828,6 +1257,48 @@ mod tests {
             "files":[],"depends_on":[],"evidence":"a focused example","done_when":"reproduced"
         })).collect();
         json!({"assignments":assignments})
+    }
+
+    #[test]
+    fn automatic_recovery_is_bounded_and_only_narrows_the_file_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut value = example();
+        value["assignments"][0]["files"] = json!(["a.rs", "b.rs"]);
+        let assignment = parse_plan(&value.to_string(), dir.path())
+            .unwrap()
+            .remove(0);
+        let mut job = Job {
+            assignment,
+            slot: 1,
+            state: JobState::Blocked,
+            retries: 0,
+            recovery: String::new(),
+            parts: Vec::new(),
+            split: false,
+        };
+        assert!(job.adjust(Some(2), "blocked", None).is_some());
+        assert_eq!(job.slot, 1);
+        assert!(job.adjust(Some(2), "blocked", None).is_some());
+        assert_eq!(job.slot, 2);
+        assert!(job.adjust(Some(3), "blocked", None).is_some());
+        assert_eq!(job.scope().files, ["a.rs"]);
+        job.parts.push("a done".into());
+        assert_eq!(job.scope().files, ["b.rs"]);
+        assert!(job.adjust(Some(4), "blocked", None).is_none());
+    }
+
+    #[test]
+    fn long_chains_and_a_single_owner_blocking_three_others_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        for deps in [[0, 1, 2, 3, 4], [0, 1, 1, 1, 0], [0, 0, 2, 3, 1]] {
+            let mut value = example();
+            for (i, dep) in deps.iter().enumerate() {
+                if *dep != 0 {
+                    value["assignments"][i]["depends_on"] = json!([dep]);
+                }
+            }
+            assert!(parse_plan(&value.to_string(), dir.path()).is_err());
+        }
     }
 
     #[test]

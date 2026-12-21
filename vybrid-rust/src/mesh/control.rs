@@ -4,7 +4,7 @@ use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,8 @@ pub(super) struct Worker {
     pub handoff: String,
     #[serde(skip)]
     pub updated: Instant,
+    #[serde(skip)]
+    pub review_until: Option<tokio::time::Instant>,
 }
 
 impl Worker {
@@ -50,6 +52,7 @@ impl Worker {
             ledger: Ledger::default(),
             handoff: String::new(),
             updated: Instant::now(),
+            review_until: None,
         }
     }
 
@@ -87,6 +90,13 @@ pub(super) struct View {
     pub repair_limit: u32,
     pub result: String,
     pub busy: bool,
+    pub alert: String,
+    #[serde(skip)]
+    pub progress: Instant,
+    #[serde(skip)]
+    pub paused_since: Option<Instant>,
+    #[serde(skip)]
+    pub stalled: bool,
     pub paused: bool,
     pub active_operations: usize,
     pub ledger: Ledger,
@@ -129,6 +139,10 @@ impl Board {
                 repair_limit: 0,
                 result: String::new(),
                 busy: false,
+                alert: String::new(),
+                progress: Instant::now(),
+                paused_since: None,
+                stalled: false,
                 paused: false,
                 active_operations: 0,
                 ledger: Ledger::default(),
@@ -156,8 +170,13 @@ impl Board {
             v.verifier_tokens = 0;
             v.paused = false;
             v.busy = true;
+            v.progress = Instant::now();
+            v.paused_since = None;
+            v.alert.clear();
+            v.stalled = false;
             for worker in &mut v.workers {
                 worker.assignment = None;
+                worker.review_until = None;
                 worker.files.clear();
                 worker.history.clear();
                 worker.handoff.clear();
@@ -174,7 +193,19 @@ impl Board {
     }
 
     pub fn update(&self, change: impl FnOnce(&mut View)) {
-        self.0.send_modify(change);
+        self.0.send_modify(|v| {
+            let old = (v.phase.clone(), v.paused, v.progress);
+            change(v);
+            if old != (v.phase.clone(), v.paused, v.progress) {
+                v.progress = Instant::now();
+                v.alert.clear();
+            }
+            if v.paused && v.active_operations == 0 {
+                v.paused_since.get_or_insert_with(Instant::now);
+            } else {
+                v.paused_since = None;
+            }
+        });
     }
 
     pub fn worker(&self, slot: usize, change: impl FnOnce(&mut Worker)) {
@@ -183,6 +214,22 @@ impl Board {
 
     pub fn phase(&self, label: impl Into<String>) {
         self.update(|v| v.phase = label.into());
+    }
+
+    // A newly runnable assignment can shorten a review that is already in a model or Cargo call.
+    pub async fn test_deadline(&self, slot: usize) {
+        let limit = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut changes = self.events();
+        loop {
+            let deadline = changes.borrow_and_update().workers[slot - 1]
+                .review_until
+                .unwrap_or(limit)
+                .min(limit);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return,
+                _ = changes.changed() => {}
+            }
+        }
     }
 
     pub fn events(&self) -> watch::Receiver<View> {
@@ -225,14 +272,29 @@ impl Controls {
     }
 
     pub fn stop(&self) {
-        self.cancel.cancel();
+        // Serialize the request with the coordinator's final status. Cancellation
+        // can wake it immediately, before the caller records the command.
         self.board.update(|v| {
-            v.paused = false;
-            v.phase = "Cancelling and draining active tools".into();
+            self.cancel.cancel();
+            if v.busy {
+                v.paused = false;
+                v.phase = "Cancelling and draining active tools".into();
+            }
         });
     }
 
-    pub fn guide(&self, slot: usize, text: &str) {
+    pub fn resume(&self) -> bool {
+        let mut resumed = false;
+        self.board.update(|v| {
+            if v.busy && v.paused && !self.cancel.is_cancelled() {
+                v.paused = false;
+                resumed = true;
+            }
+        });
+        resumed
+    }
+
+    pub fn guide(&self, slot: usize, text: &str) -> bool {
         let mut notes = self.guidance.lock().unwrap();
         let previous = &notes[slot];
         notes[slot] = crate::tools::output::truncate_utf8_middle(
@@ -240,6 +302,8 @@ impl Controls {
             4096,
             "guidance",
         );
+        drop(notes);
+        self.resume()
     }
 
     pub fn guidance(&self, slot: usize) -> String {
@@ -248,6 +312,40 @@ impl Controls {
             return notes[0].clone();
         }
         format!("{}{}", notes[0], notes[slot])
+    }
+
+    // Registration, streams and heartbeats can remain active without completing work.
+    // Only expire a drained pause or a wait with no executable assignment.
+    pub fn watchdog(&self, now: Instant) -> bool {
+        let mut changed = false;
+        self.board.0.send_if_modified(|v| {
+            if !v.busy || self.cancel.is_cancelled() {
+                return false;
+            }
+            let paused = v.paused_since.is_some();
+            let elapsed = now.saturating_duration_since(v.paused_since.unwrap_or(v.progress));
+            let parked = matches!(v.phase.as_str(), "Waiting for guidance, retry or reassignment" | "Waiting for five workers");
+            if (paused || parked) && v.active_operations == 0 && elapsed >= Duration::from_secs(600) {
+                v.stalled = true;
+                self.cancel.cancel();
+                v.alert = "Stalled for 10 minutes. Review applied changes and start a new /mesh task.".into();
+            } else if v.paused && !paused || elapsed < Duration::from_secs(if paused { 60 } else { 120 }) {
+                return false;
+            } else {
+                let message = if paused {
+                    "Mesh paused and idle. Use /mesh resume or /mesh guide <id> <message>."
+                } else if parked {
+                    "No progress for 120s. Inspect /dash or use /logs in /control, resolve the blocker, then /mesh retry."
+                } else {
+                    "No progress for 120s. Inspect /dash or use /logs in /control and send /mesh guide <id> <message>."
+                };
+                if v.alert == message { return false; }
+                v.alert = message.into();
+            }
+            changed = true;
+            true
+        });
+        changed
     }
 
     // Admission and pause share the same lock. "Paused" means even previously

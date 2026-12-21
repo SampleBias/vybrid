@@ -20,6 +20,16 @@ pub(super) struct Roots {
     _ownership: File,
 }
 
+// Share the worktree identity across shells with different HOME or CWD values.
+pub(super) fn lock_path(git: &Path, uid: u32) -> Result<PathBuf> {
+    let metadata = git.metadata()?;
+    Ok(PathBuf::from(format!(
+        "/tmp/vybrid-mesh-{uid}-{}-{}.lock",
+        metadata.dev(),
+        metadata.ino()
+    )))
+}
+
 impl Roots {
     pub async fn prepare() -> Result<Self> {
         ensure!(cfg!(target_os = "linux"), "mesh requires Linux");
@@ -81,15 +91,8 @@ impl Roots {
             !runtime.path().starts_with(&git),
             "mesh runtime must be outside the checkout"
         );
-        let metadata = git.metadata()?;
-        // Use filesystem identity so two shells with different HOME or CWD
-        // values cannot claim the same worktree.
         let uid = runtime.path().metadata()?.uid();
-        let lock = PathBuf::from(format!(
-            "/tmp/vybrid-mesh-{uid}-{}-{}.lock",
-            metadata.dev(),
-            metadata.ino()
-        ));
+        let lock = lock_path(&git, uid)?;
         let ownership = OpenOptions::new()
             .read(true)
             .write(true)

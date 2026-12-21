@@ -6,6 +6,7 @@ mod dashboard;
 mod files;
 mod input;
 mod launch;
+mod operator;
 mod plan;
 mod pool;
 mod session;
@@ -23,13 +24,22 @@ use std::{pin::Pin, sync::Arc};
 
 use control::Board;
 pub(crate) use launch::supervise_cargo;
+pub(crate) use operator::attach;
 use plan::Assignment;
-pub(crate) use plan::Task;
+pub(crate) use plan::{IntegrationGap, Task};
 pub(crate) use session::run;
 pub(crate) use verifier::entry as verify;
 pub(crate) use worker::entry;
 
 const COUNT: usize = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorkerLimit {
+    #[error("Three completion limits in this assignment. Split the work into smaller edits before retrying.")]
+    Length,
+    #[error("Reached {0} tool rounds. Continue from the current files with smaller steps.")]
+    Rounds(u32),
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Selection {
@@ -135,11 +145,27 @@ pub(crate) fn is_subagent() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn record_truncation() -> Option<u8> {
+    ACTOR
+        .try_with(|actor| match actor {
+            Actor::Worker(worker) if !worker.verifier => Some(
+                worker
+                    .truncations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
+            ),
+            _ => None,
+        })
+        .ok()
+        .flatten()
+}
+
 pub(crate) fn tools(default: &'static [Tool]) -> &'static [Tool] {
     ACTOR
         .try_with(|actor| match actor {
             Actor::Primary(_) => workspace::primary_tools(),
             Actor::Chat => &[],
+            Actor::Worker(remote) if remote.handoff_only => &[],
             Actor::Worker(remote) if remote.verifier => verifier::tools(),
             Actor::Worker(remote) => workspace::tools(remote.writer),
         })
@@ -342,10 +368,34 @@ mod tests {
                 assert_eq!(value["reasoning_effort"], "low");
             }
         }
+        let mut names: Vec<_> = verifier::tools()
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["read_file", "read_multiple_files", "run_cargo"]);
         assert!(verifier::tools().iter().all(|t| AgentRole::Verifier
             .tools()
             .iter()
             .any(|v| t.function.name == v.function.name)));
+    }
+
+    #[test]
+    fn a_fast_blocker_is_announced_even_when_all_workers_just_came_online() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = Selection::from_config(&config(dir.path(), LlmProvider::Groq)).unwrap();
+        let board = Board::new(pin, dir.path().into());
+        let before = board.view();
+        board.update(|view| {
+            view.busy = true;
+            for worker in &mut view.workers {
+                worker.set(control::Status::Idle, "Connected");
+            }
+            view.workers[0].set(control::Status::Blocked, "Need a decision");
+        });
+        let notice = session::announcement(&before, &board.view()).unwrap();
+        assert!(notice.contains("Need a decision"), "{notice}");
+        assert!(notice.contains("5/5 online"), "{notice}");
     }
 
     #[test]
@@ -360,6 +410,76 @@ mod tests {
             config.lm_studio_base_url = url.into();
             assert!(Selection::from_config(&config).is_err());
         }
+    }
+
+    #[test]
+    fn chat_keeps_blockers_and_dependencies_with_long_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = Selection::from_config(&config(dir.path(), LlmProvider::Groq)).unwrap();
+        let mut view = Board::new(pin, dir.path().into()).view();
+        for worker in &mut view.workers {
+            worker.assignment = Some(Assignment {
+                id: worker.slot,
+                title: "Inspect".into(),
+                instructions: "x".repeat(4096),
+                files: vec![],
+                depends_on: if worker.slot == 4 { vec![3] } else { vec![] },
+                evidence: "y".repeat(4096),
+                done_when: "z".repeat(4096),
+            });
+        }
+        view.workers[2].set(control::Status::Blocked, "Need a smaller change");
+        let state = chat::live_context(&view, "", "Latest handoff");
+        let bounded = crate::tools::output::truncate_utf8_middle(&state, 16_384, "mesh state");
+        for text in [
+            "Need a smaller change",
+            "assignment 4 depends on [3]",
+            "Latest handoff",
+        ] {
+            assert!(bounded.contains(text));
+        }
+    }
+
+    #[test]
+    fn a_late_stop_cannot_overwrite_a_terminal_mesh_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = Selection::from_config(&config(dir.path(), LlmProvider::Groq)).unwrap();
+        let board = Board::new(pin, dir.path().into());
+        let (ctrl, _) = Controls::new(board.clone());
+        board.update(|v| v.busy = true);
+        ctrl.stop();
+        assert!(board.view().phase.starts_with("Cancelling"));
+        board.update(|v| {
+            v.busy = false;
+            v.phase = "Cancelled".into();
+        });
+        ctrl.stop();
+        assert_eq!(board.view().phase, "Cancelled");
+    }
+
+    #[tokio::test]
+    async fn guide_resumes_a_drained_pause_and_watchdog_only_expires_parked_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = Selection::from_config(&config(dir.path(), LlmProvider::Groq)).unwrap();
+        let board = Board::new(pin.clone(), dir.path().into());
+        board.reset("test", pin, 2);
+        let (ctrl, _) = Controls::new(board.clone());
+        let at = |seconds| board.view().progress + Duration::from_secs(seconds);
+        board.phase("Implementing");
+        assert!(!ctrl.watchdog(at(119)));
+        assert!(ctrl.watchdog(at(120)));
+        assert!(!board.view().alert.is_empty());
+        let permit = ctrl.permit().await.unwrap();
+        board.update(|v| v.paused = true);
+        assert!(!ctrl.watchdog(at(601)));
+        drop(permit);
+        assert!(ctrl.watchdog(board.view().paused_since.unwrap() + Duration::from_secs(60)));
+        assert!(ctrl.guide(1, "smaller edits"));
+        assert!(board.view().alert.is_empty());
+        drop(ctrl.try_permit().unwrap().unwrap());
+        board.phase("Waiting for guidance, retry or reassignment");
+        assert!(ctrl.watchdog(at(600)));
+        assert!(ctrl.cancel.is_cancelled() && board.view().stalled);
     }
 
     #[tokio::test]
