@@ -8,6 +8,9 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::file_ops::normalize_path;
+use crate::rust_agent_reference::{
+    RUST_CARGO_QUICKREF, RUST_COMPILE_FIX_LOOP, RUST_DIAGNOSTICS_HINTS, RUST_REVIEW_HEURISTICS,
+};
 
 const MAX_RUST_HELP_BYTES: usize = 64 * 1024;
 
@@ -17,6 +20,10 @@ fn truncate_text(text: &str, max_bytes: usize) -> String {
 
 fn concept_hint(code_or_topic: &str) -> Option<&'static str> {
     match code_or_topic.trim().to_ascii_lowercase().as_str() {
+        "cargo" => Some(RUST_CARGO_QUICKREF),
+        "compile" => Some(RUST_COMPILE_FIX_LOOP),
+        "diagnostics" => Some(RUST_DIAGNOSTICS_HINTS),
+        "review" => Some(RUST_REVIEW_HEURISTICS),
         "e0382" | "moved value" | "move" => Some(
             "Moved value: decide whether the value should be owned, borrowed, cloned, or restructured so ownership moves only once.",
         ),

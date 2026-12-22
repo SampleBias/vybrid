@@ -21,9 +21,23 @@ pub fn index_path() -> PathBuf {
 }
 
 pub fn read_project_index() -> Result<String> {
+    read_index(false)
+}
+
+pub(crate) fn read_index(preview_missing: bool) -> Result<String> {
     let ctx = ProjectContext::discover();
     let path = ctx.root().join(INDEX_FILE_NAME);
     if !path.exists() {
+        // Answer navigation in one tool round without creating project files.
+        // Avoid walking a home or scratch directory without a project marker.
+        if preview_missing
+            && (ctx.root().join(".git").exists() || ctx.root().join("Cargo.toml").is_file())
+        {
+            return Ok(format!(
+                "Current project index (in memory only). Use this map for navigation. Save with `generate_project_index` only if requested.\n\n{}",
+                build_index(&ctx)?
+            ));
+        }
         return Ok(format!(
             "No `{}` found at project root `{}`. Use `generate_project_index` or `/index refresh` before broad project navigation.",
             INDEX_FILE_NAME,
@@ -40,6 +54,10 @@ pub fn read_project_index() -> Result<String> {
 }
 
 pub fn generate_project_index(force: bool) -> Result<String> {
+    generate_index(force, false)
+}
+
+pub(crate) fn generate_index(force: bool, include_contents: bool) -> Result<String> {
     let ctx = ProjectContext::discover();
     let path = ctx.root().join(INDEX_FILE_NAME);
 
@@ -57,11 +75,16 @@ pub fn generate_project_index(force: bool) -> Result<String> {
     let content = build_index(&ctx)?;
     fs::write(&path, &content).with_context(|| format!("Failed to write {}", path.display()))?;
 
-    Ok(format!(
+    let mut result = format!(
         "Generated `{}` ({} bytes). Paths in the index are root-relative.",
         ctx.root_relative(&path),
         content.len()
-    ))
+    );
+    if include_contents {
+        result.push_str("\n\n");
+        result.push_str(&content);
+    }
+    Ok(result)
 }
 
 fn build_index(ctx: &ProjectContext) -> Result<String> {
@@ -171,9 +194,10 @@ fn collect_entries(root: &Path, dir: &Path, entries: &mut Vec<IndexEntry>) -> Re
         }
 
         let rel = path.strip_prefix(root).unwrap_or(&path);
-        if path.is_dir() {
+        let kind = child.file_type()?;
+        if kind.is_dir() {
             collect_entries(root, &path, entries)?;
-        } else if should_include_file(&path) {
+        } else if kind.is_file() && should_include_file(&path) {
             entries.push(IndexEntry {
                 path: rel.display().to_string(),
                 kind: file_kind(&path),

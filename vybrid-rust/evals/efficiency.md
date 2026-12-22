@@ -16,6 +16,31 @@ Missing reports or usage make token totals lower bounds. With no passes the rati
    and time to first chunk. Measure peak memory separately. Price uncached input, cached input and output
    at their respective rates. Local scripted results cannot establish production savings.
 
+## Ordinary interactive chat
+
+To count model requests per user turn, launch `VYBRID_METRICS_FILE="$HOME/.vybrid/chat.jsonl" vybrid`.
+Use a fresh log for each comparison. This `jq` command includes failed attempts and excludes
+mesh, UT and headless tasks.
+
+```sh
+jq -s '
+  map(select(.event == "task" and .interactive_chat == true))
+  | if length == 0 then "No completed chat turns"
+    else {turns: length, requests: (map(.requests) | add),
+          requests_per_turn: ((map(.requests) | add) / length),
+          incomplete_requests: (map(.incomplete_requests) | add),
+          tool_failures: (map(.tool_failures) | add)}
+    end
+' "$HOME/.vybrid/chat.jsonl"
+```
+
+Compare identical tasks, final answers and on-disk results. A response can request
+several tools together. Count that as one model request. A local `file_context` event
+reports a bounded read before generation. Match its `task_id` to the task record.
+Jev decisions and catalog lookups are separate from model generation. Check the
+`phase` field of individual `request` events for compaction calls. Abandoned turns
+may lack a final `task` event, so check for unmatched request IDs before drawing conclusions.
+
 ## Regression cases
 
 Exercise the [eight Rust scenarios](rust_agent_scenarios.md) and these boundaries.

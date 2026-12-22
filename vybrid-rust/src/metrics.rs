@@ -223,6 +223,7 @@ pub struct TaskMetrics {
     pub id: String,
     started: Instant,
     path: Option<PathBuf>,
+    interactive_chat: bool,
 }
 impl Default for TaskMetrics {
     fn default() -> Self {
@@ -231,6 +232,10 @@ impl Default for TaskMetrics {
 }
 impl TaskMetrics {
     pub fn new() -> Self {
+        Self::for_turn(false)
+    }
+
+    pub fn for_turn(interactive_chat: bool) -> Self {
         let id = uuid::Uuid::new_v4().to_string();
         if let Ok(mut ledgers) = LEDGERS.lock() {
             ledgers.insert(id.clone(), Ledger::default());
@@ -239,6 +244,18 @@ impl TaskMetrics {
             id,
             started: Instant::now(),
             path: destination(),
+            interactive_chat,
+        }
+    }
+
+    /// Local reads are neither provider requests nor model-issued tool calls.
+    #[cfg(unix)]
+    pub fn file_context(&self, files: usize, bytes: usize) {
+        if self.path.is_some() {
+            emit(
+                self.path.as_ref(),
+                json!({"event": "file_context", "task_id": self.id, "files": files, "bytes": bytes}),
+            );
         }
     }
 
@@ -247,7 +264,14 @@ impl TaskMetrics {
         let ledger = self.take_ledger();
         emit(
             self.path.as_ref(),
-            json!({ "event": "task", "task_id": self.id, "elapsed_ms": self.started.elapsed().as_millis(), "returned_successfully": success, "requests": ledger.requests, "total_tokens": ledger.total_tokens, "cached_tokens": ledger.cached_tokens, "tool_calls": ledger.tool_calls }),
+            json!({
+                "event": "task", "task_id": self.id, "interactive_chat": self.interactive_chat,
+                "elapsed_ms": self.started.elapsed().as_millis(), "returned_successfully": success,
+                "requests": ledger.requests, "incomplete_requests": ledger.incomplete_requests,
+                "usage_missing_requests": ledger.usage_missing_requests,
+                "total_tokens": ledger.total_tokens, "cached_tokens": ledger.cached_tokens,
+                "tool_calls": ledger.tool_calls, "tool_failures": ledger.tool_failures,
+            }),
         );
         ledger
     }

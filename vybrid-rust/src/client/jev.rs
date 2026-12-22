@@ -34,6 +34,32 @@ pub struct TierModels {
     pub quick: String,
 }
 
+impl TierModels {
+    /// When all four tiers agree, task classification cannot distinguish them.
+    /// The provider's pinned model is still a separate fallback.
+    pub fn shared_model(&self) -> Option<&str> {
+        let model = self.prep.trim();
+        (!model.is_empty()
+            && self.code.trim() == model
+            && self.code_hard.trim() == model
+            && self.quick.trim() == model)
+            .then_some(model)
+    }
+
+    /// For matching tiers there is at most one other configured model after
+    /// the shared model or its fallback runs out of output tokens.
+    pub fn direct_replacement(&self, pinned: &str, failed: &str) -> Option<RouteChoice> {
+        let shared = self.shared_model()?;
+        if shared != failed {
+            Some(choice("direct", shared))
+        } else if !pinned.trim().is_empty() && pinned != failed {
+            Some(fallback_choice(pinned, Some("output limit")))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Judgment {
     pub task_kind: String,
@@ -59,6 +85,9 @@ impl RouteChoice {
     }
 
     pub fn status_line(&self) -> String {
+        if self.label == "direct" {
+            return format!("direct → {} (all tiers match)", self.model);
+        }
         match self.note {
             Some(note) => format!("jev → {} {} ({note})", self.label, self.model),
             None => format!("jev → {} {}", self.label, self.model),
@@ -232,7 +261,9 @@ pub async fn route_turn(
 ) -> Result<RouteChoice> {
     let api_key = api_key.trim();
     let choice = classify_turn(api_key, latest_task, previous_task, tiers, pinned).await?;
-    if choice.is_fallback() {
+    // The pinned model is already the fallback. OpenRouter aliases are
+    // resolved by the provider and never need a catalog lookup.
+    if choice.is_fallback() || choice.model == pinned || choice.model.starts_with('~') {
         return Ok(choice);
     }
     let fit = match fetch_models(api_key, &ModelQuery::FullCatalog, false).await {
@@ -242,8 +273,8 @@ pub async fn route_turn(
     Ok(apply_catalog(choice, fit, pinned))
 }
 
-/// Provider-independent classification. The caller validates the selected ID
-/// against the chat provider's catalog; this request always uses OpenRouter.
+/// Resolve matching tiers locally. Otherwise ask Jev on OpenRouter. The caller
+/// validates the selected ID against the chat provider's catalog in both cases.
 pub async fn classify_turn(
     api_key: &str,
     latest_task: &str,
@@ -251,6 +282,9 @@ pub async fn classify_turn(
     tiers: &TierModels,
     pinned: &str,
 ) -> Result<RouteChoice> {
+    if let Some(model) = tiers.shared_model() {
+        return Ok(choice("direct", model));
+    }
     let judgment = judge(api_key, &task_state(latest_task, previous_task)).await?;
     Ok(select_tier(&judgment, tiers, pinned))
 }
@@ -432,6 +466,75 @@ mod tests {
             code_hard: "code-hard-model".into(),
             quick: "quick-model".into(),
         }
+    }
+
+    fn matching_tiers(id: &str) -> TierModels {
+        TierModels {
+            prep: id.into(),
+            code: id.into(),
+            code_hard: id.into(),
+            quick: id.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn matching_tiers_resolve_without_a_decision_and_still_validate_the_model() {
+        let mut tiers = matching_tiers("provider/shared");
+        tiers.quick = " provider/shared ".into();
+        // An empty credential always fails if the decision path is reached.
+        let direct = classify_turn("", "task", Some("prior"), &tiers, "base")
+            .await
+            .unwrap();
+        assert_eq!(direct.model, "provider/shared");
+        assert_eq!(
+            direct.status_line(),
+            "direct → provider/shared (all tiers match)"
+        );
+        for fit in [CatalogFit::Missing, CatalogFit::NoTools] {
+            assert_eq!(apply_catalog(direct.clone(), fit, "base").model, "base");
+        }
+        assert_eq!(
+            apply_catalog(direct.clone(), CatalogFit::Usable, "base"),
+            direct
+        );
+        assert_eq!(
+            apply_groq_catalog(direct, None, "groq-base").model,
+            "groq-base"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_tier_must_match_a_nonempty_model_to_skip_jev() {
+        assert!(matching_tiers(" ").shared_model().is_none());
+        for index in 0..4 {
+            let mut tiers = matching_tiers("provider/shared");
+            let slots = [
+                &mut tiers.prep,
+                &mut tiers.code,
+                &mut tiers.code_hard,
+                &mut tiers.quick,
+            ];
+            *slots[index] = "provider/other".into();
+            assert!(tiers.shared_model().is_none());
+            let error = classify_turn("", "task", None, &tiers, "base")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("OpenRouter API key"));
+        }
+    }
+
+    #[test]
+    fn direct_recovery_never_reselects_the_exhausted_model() {
+        let tiers = matching_tiers("shared");
+        let next = tiers.direct_replacement("base", "shared").unwrap();
+        assert!(next.is_fallback());
+        assert_eq!(next.model, "base");
+        assert_eq!(
+            tiers.direct_replacement("base", "base").unwrap().model,
+            "shared"
+        );
+        assert!(tiers.direct_replacement("shared", "shared").is_none());
+        assert!(tiers.direct_replacement("", "shared").is_none());
     }
 
     fn judgment(

@@ -91,7 +91,7 @@ pub struct Config {
     pub lm_studio_model: Option<String>,
     pub openrouter_api_key: Option<String>,
     pub openrouter_model: String,
-    /// `VYBRID_JEV_ROUTING` — when on, OpenRouter turns ask Jev which tier model to use.
+    /// `VYBRID_JEV_ROUTING` enables OpenRouter tiers. Matching tiers resolve locally.
     pub jev_routing: bool,
     pub jev_model_prep: String,
     pub jev_model_code: String,
@@ -119,6 +119,8 @@ pub struct Config {
     pub groq_service_tier: String,
     /// `VYBRID_MAX_TOOL_ROUNDS` — tool rounds per turn before asking to continue.
     pub max_tool_rounds: u32,
+    /// Supply explicitly requested small source files in the first chat request.
+    pub preload_reads: bool,
 }
 
 impl Config {
@@ -303,6 +305,9 @@ impl Config {
             reasoning_effort,
             groq_service_tier,
             max_tool_rounds,
+            preload_reads: std::env::var("VYBRID_PRELOAD_READS")
+                .map(|value| parse_bool_env(&value))
+                .unwrap_or(true),
         })
     }
 
@@ -463,6 +468,15 @@ impl Config {
             LlmProvider::OpenRouter => self.jev_routing,
             LlmProvider::LmStudio => false,
         }
+    }
+
+    /// The provider menus can edit either set of tiers. Only the active
+    /// provider's enabled set may affect chat and output-limit recovery.
+    pub fn active_jev_tiers(&self) -> Option<crate::client::jev::TierModels> {
+        self.jev_enabled().then(|| match self.llm_provider {
+            LlmProvider::Groq => self.groq_jev_models.clone(),
+            _ => self.jev_tier_models(),
+        })
     }
 
     /// Writes or updates `VYBRID_LLM_PROVIDER` (`groq`, `lmstudio`, or `openrouter`).
@@ -880,6 +894,7 @@ mod tests {
             reasoning_effort: None,
             groq_service_tier: DEFAULT_GROQ_SERVICE_TIER.to_string(),
             max_tool_rounds: DEFAULT_MAX_TOOL_ROUNDS,
+            preload_reads: true,
         }
     }
 
@@ -891,6 +906,28 @@ mod tests {
         assert_eq!(params.1, OPENROUTER_BASE_URL);
         assert_eq!(params.2, "anthropic/claude-sonnet-4");
         assert!(config.build_chat_client().is_some());
+    }
+
+    #[test]
+    fn only_enabled_tiers_for_the_active_provider_can_route_a_turn() {
+        let mut config = test_config();
+        config.jev_model_prep = "shared".into();
+        config.jev_model_code = "shared".into();
+        config.jev_model_code_hard = "shared".into();
+        config.jev_model_quick = "shared".into();
+        assert!(config.active_jev_tiers().is_none());
+        config.jev_routing = true;
+        assert_eq!(
+            config.active_jev_tiers().unwrap().shared_model(),
+            Some("shared")
+        );
+        assert_ne!(config.active_model_id(), "shared");
+        config.llm_provider = LlmProvider::Groq;
+        assert!(config.active_jev_tiers().is_none());
+        config.groq_jev_routing = true;
+        assert!(config.active_jev_tiers().unwrap().shared_model().is_none());
+        config.llm_provider = LlmProvider::LmStudio;
+        assert!(config.active_jev_tiers().is_none());
     }
 
     #[test]

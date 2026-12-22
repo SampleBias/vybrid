@@ -6,6 +6,7 @@ use dialoguer::{Input, Password, Select};
 
 use crate::client::groq::GroqClient;
 use crate::client::groq_models::{self, ModelQuery as GroqModelQuery};
+use crate::client::jev::TierModels;
 use crate::client::openrouter::{
     clear_model_cache, fetch_models, format_model_label, ModelQuery, OpenRouterModel,
     POPULAR_PROVIDERS,
@@ -16,6 +17,17 @@ use crate::ui;
 
 const MENU_PAGE_SIZE: usize = 8;
 const MODEL_PAGE_SIZE: usize = 12;
+
+fn routing_status(enabled: bool, tiers: &TierModels, pinned: &str) -> String {
+    if !enabled {
+        return format!("Jev off · {pinned}");
+    }
+    match tiers.shared_model() {
+        Some(id) if id == pinned => format!("Direct · {id} (all tiers match)"),
+        Some(id) => format!("Direct · {id} (all tiers match) · fallback {pinned}"),
+        None => format!("Jev on · fallback {pinned}"),
+    }
+}
 
 fn saved_env_locations(config: &Config) -> String {
     format!(
@@ -82,9 +94,12 @@ async fn handle_groq_menu(config: &mut Config, client: &mut Option<GroqClient>) 
         ];
         let sel = Select::new()
             .with_prompt(format!(
-                "Groq (current: {}, jev {})",
-                config.groq_model,
-                if config.groq_jev_routing { "on" } else { "off" }
+                "Groq · {}",
+                routing_status(
+                    config.groq_jev_routing,
+                    &config.groq_jev_models,
+                    &config.groq_model
+                )
             ))
             .items(&items)
             .max_length(MENU_PAGE_SIZE)
@@ -178,6 +193,7 @@ async fn handle_groq_menu(config: &mut Config, client: &mut Option<GroqClient>) 
             },
             4 => {
                 if !config.groq_jev_routing
+                    && config.groq_jev_models.shared_model().is_none()
                     && config
                         .openrouter_api_key
                         .as_deref()
@@ -187,8 +203,15 @@ async fn handle_groq_menu(config: &mut Config, client: &mut Option<GroqClient>) 
                     continue;
                 }
                 config.set_groq_jev_routing(!config.groq_jev_routing)?;
-                println!("{}", style(format!("Groq Jev routing {}. Jev decisions use OpenRouter; chat uses Groq. {} is the pinned fallback.",
-                    if config.groq_jev_routing { "on" } else { "off" }, config.groq_model)).green());
+                println!(
+                    "{}",
+                    style(routing_status(
+                        config.groq_jev_routing,
+                        &config.groq_jev_models,
+                        &config.groq_model
+                    ))
+                    .green()
+                );
             }
             5 => {
                 if let Err(error) = handle_groq_jev_tiers(config).await {
@@ -403,9 +426,12 @@ async fn handle_openrouter_menu(
         ];
         let sel = Select::new()
             .with_prompt(format!(
-                "OpenRouter (current: {}, jev {})",
-                config.openrouter_model,
-                if config.jev_routing { "on" } else { "off" }
+                "OpenRouter · {}",
+                routing_status(
+                    config.jev_routing,
+                    &config.jev_tier_models(),
+                    &config.openrouter_model
+                )
             ))
             .items(&items)
             .max_length(MENU_PAGE_SIZE)
@@ -495,16 +521,6 @@ async fn handle_openrouter_menu(
                     ))
                     .green()
                 );
-                if enabled {
-                    println!(
-                        "{}",
-                        style(format!(
-                            "Each OpenRouter turn asks Jev, then uses a tier model. {} stays the fallback.",
-                            config.openrouter_model
-                        ))
-                        .dim()
-                    );
-                }
             }
             4 => {
                 handle_jev_tier_models(config).await?;

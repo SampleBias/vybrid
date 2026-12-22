@@ -62,3 +62,25 @@ async fn explain_rust_diagnostic_includes_builtin_hint() {
     let explanation = explain_rust_diagnostic("E0382").await.unwrap();
     assert!(explanation.contains("Moved value") || explanation.contains("use of moved value"));
 }
+
+#[tokio::test]
+async fn diagnostic_tool_exposes_each_reference_independently() {
+    use vybrid::rust_agent_reference::{
+        RUST_CARGO_QUICKREF, RUST_COMPILE_FIX_LOOP, RUST_DIAGNOSTICS_HINTS, RUST_REVIEW_HEURISTICS,
+    };
+    let references = [
+        ("cargo", RUST_CARGO_QUICKREF),
+        ("compile", RUST_COMPILE_FIX_LOOP),
+        ("diagnostics", RUST_DIAGNOSTICS_HINTS),
+        ("review", RUST_REVIEW_HEURISTICS),
+    ];
+    for (topic, text) in references {
+        let result = explain_rust_diagnostic(topic).await.unwrap();
+        assert!(result.contains(text));
+        for (other, other_text) in references {
+            if other != topic {
+                assert!(!result.contains(other_text));
+            }
+        }
+    }
+}

@@ -138,6 +138,12 @@ pub fn session_location_block() -> String {
         .ok()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    if cwd == root && !pinned {
+        return format!(
+            "Current working directory and project root: {}",
+            format_path_for_display(root)
+        );
+    }
     let pin_note = if pinned {
         "\n- Note: VYBRID_PROJECT_ROOT is set; tool paths resolve relative to project root above."
     } else {

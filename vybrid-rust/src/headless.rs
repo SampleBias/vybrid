@@ -150,6 +150,7 @@ async fn run_task(mut config: Config, args: RunArgs) -> Result<ExitCode, String>
         output_store: ToolOutputStore::new(config.progress_dir.clone()),
         task_id: None,
         role,
+        interactive_chat: false,
     };
     println!(
         "{}",

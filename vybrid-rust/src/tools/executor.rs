@@ -20,6 +20,9 @@ pub struct ToolRuntime {
     pub output_store: output::ToolOutputStore,
     pub task_id: Option<String>,
     pub role: crate::role::AgentRole,
+    /// Only for direct user prompts in the REPL. UT and mesh use their own
+    /// project context, tools and verification flow.
+    pub interactive_chat: bool,
 }
 
 #[derive(Debug)]
@@ -370,11 +373,11 @@ async fn execute_tool_inner(
                 .await
         }
 
-        "read_project_index" => crate::project_index::read_project_index(),
+        "read_project_index" => crate::project_index::read_index(runtime.interactive_chat),
 
         "generate_project_index" => {
             let force = args["force"].as_bool().unwrap_or(false);
-            crate::project_index::generate_project_index(force)
+            crate::project_index::generate_index(force, runtime.interactive_chat)
         }
 
         "list_memory_topics" => memory::list_memory_topics(runtime.memory.as_ref()),

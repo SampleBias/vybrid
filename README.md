@@ -66,7 +66,15 @@ For a task without interactive prompts: `vybrid run "Fix the failing build"`.
 
 When the provider sends a reasoning summary, it appears collapsed above `You>`. Press **Ctrl+O** while typing to toggle it without losing your draft. Use **PgUp** and **PgDn** for longer summaries. If the provider sends only the existing Thinking text, the panel is labeled **Thinking**. Toggling is local and leaves `/thinking` settings unchanged.
 
-If a response hits its output limit, Vybrid discards unfinished tool calls and keeps completed work. With Jev enabled, it asks Jev once per turn for a different model on the same provider. If routing is off, unavailable, or the replacement also hits the limit, you can choose another model for this turn or stop. For LM Studio, enter the ID of another loaded model. Your saved settings stay unchanged. Headless runs never prompt and get at most one recovery attempt per turn.
+For ordinary chat, Groq and OpenRouter each have four optional routing tiers in `/menu`. With routing enabled, matching tiers use their shared model directly. The menu shows **Direct** and the configured fallback. Different tiers use a Jev decision on OpenRouter. Turning routing off uses the provider’s base model.
+
+In ordinary chat on Unix, you can start with `Read src/lib.rs and src/fees.rs. How is the fee calculated?` or `Change BASE in src/fees.rs from 12 to 14.` Vybrid can read the named files locally and include their current contents in the first model request. This saves a separate request to decide which files to read. The shortcut covers up to four Git-tracked Rust source files or Cargo manifests with at most 6 KiB of content in total. Ranges, untracked files, links and larger reads use regular tools. Set `VYBRID_PRELOAD_READS=off` to leave all file reads to the model.
+
+When the model requests a missing project index in a Git or Cargo project, ordinary chat can return a live map without writing `index.md`. Use `/index refresh` to save an index. The [efficiency guide](vybrid-rust/evals/efficiency.md#ordinary-interactive-chat) explains how to measure requests per ordinary chat turn separately from mesh and automated runs.
+
+Vybrid keeps tool definitions stable across turns. Detailed Rust guides are available through `explain_rust_diagnostic` on demand. Its reference topics are `cargo`, `compile`, `diagnostics` and `review`.
+
+If a response hits its output limit, Vybrid discards unfinished tool calls and keeps completed work. Direct routing can switch once to a distinct, available fallback. With different tiers, Jev can reassess the task once. If routing is off, unavailable, or the replacement also hits the limit, you can choose another model for this turn or stop. For LM Studio, enter the ID of another loaded model. Your saved settings stay unchanged. Headless runs never prompt and get at most one recovery attempt per turn.
 
 ### Work with a mesh
 

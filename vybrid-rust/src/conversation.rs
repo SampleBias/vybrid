@@ -306,6 +306,12 @@ impl Conversation {
         self.tokens_from(self.request_floor)
     }
 
+    /// Recent messages still visible to the model, excluding the system prompt
+    /// and anything dropped by the sticky request floor.
+    pub(crate) fn active_tail(&self) -> &[Message] {
+        &self.messages[self.request_floor.min(self.messages.len())..]
+    }
+
     pub fn add_tool_result(&mut self, tool_call_id: &str, result: &str) {
         self.messages.push(Message {
             role: "tool".to_string(),
@@ -336,7 +342,7 @@ impl Conversation {
             return Cow::Borrowed(&self.messages);
         }
 
-        let tail = &self.messages[self.request_floor.min(self.messages.len())..];
+        let tail = self.active_tail();
         let mut out = Vec::with_capacity(tail.len() + 2);
         if let Some(system) = self.messages.first() {
             if system.role == "system" {

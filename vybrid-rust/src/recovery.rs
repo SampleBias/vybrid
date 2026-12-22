@@ -44,30 +44,28 @@ impl Recovery {
             .yellow()
         );
 
-        let route = !pinned && first.is_none() && config.jev_enabled();
-        let models = if route {
-            let mut spinner = ui::SpinnerGuard::status("jev");
-            let latest = conversation.latest_task_text().unwrap_or_default();
-            let previous = conversation.previous_task_text();
-            let (models, decision) = tokio::join!(
-                Catalog::load(config),
-                jev::reassess_after_limit(
-                    config.openrouter_api_key.as_deref().unwrap_or_default(),
-                    &latest,
-                    previous.as_deref(),
-                    failed,
-                )
-            );
+        let tiers = if !pinned && first.is_none() {
+            config.active_jev_tiers()
+        } else {
+            None
+        };
+        let models = if let Some(tiers) = tiers {
+            let label = if tiers.shared_model().is_some() {
+                "models"
+            } else {
+                "jev"
+            };
+            let mut spinner = ui::SpinnerGuard::status(label);
+            let (models, decision) =
+                Catalog::reroute(config, conversation, &tiers, failed, can_ask).await;
             spinner.finish().await;
             match decision {
-                Ok(judgment) => {
-                    if let Some(next) = models.replacement(config, &judgment, failed) {
-                        println!("{}", style(next.status_line()).dim());
-                        *self = Self::Rerouted(failed.to_owned());
-                        return Ok(Some(next.model));
-                    }
-                    println!("Jev found no other available model for this task.");
+                Ok(Some(next)) => {
+                    crate::print_route(&tiers, &next);
+                    *self = Self::Rerouted(failed.to_owned());
+                    return Ok(Some(next.model));
                 }
+                Ok(None) => println!("No other configured model is available for this task."),
                 Err(error) => println!(
                     "Jev could not reroute this task ({})",
                     jev::brief_error(&error)
@@ -103,6 +101,39 @@ enum Catalog {
 }
 
 impl Catalog {
+    async fn reroute(
+        config: &Config,
+        conversation: &Conversation,
+        tiers: &jev::TierModels,
+        failed: &str,
+        can_ask: bool,
+    ) -> (Self, Result<Option<jev::RouteChoice>>) {
+        let pinned = config.active_model_id();
+        if tiers.shared_model().is_some() {
+            let next = tiers.direct_replacement(&pinned, failed);
+            if next.is_none() && !can_ask {
+                return (Self::Manual, Ok(None));
+            }
+            let models = Self::load(config).await;
+            let next = next.filter(|route| models.usable(&route.model));
+            return (models, Ok(next));
+        }
+
+        let latest = conversation.latest_task_text().unwrap_or_default();
+        let previous = conversation.previous_task_text();
+        let (models, decision) = tokio::join!(
+            Self::load(config),
+            jev::reassess_after_limit(
+                config.openrouter_api_key.as_deref().unwrap_or_default(),
+                &latest,
+                previous.as_deref(),
+                failed,
+            )
+        );
+        let next = decision.map(|judgment| models.replacement(tiers, &judgment, &pinned, failed));
+        (models, next)
+    }
+
     async fn load(config: &Config) -> Self {
         let fetch = async {
             match config.llm_provider {
@@ -128,28 +159,22 @@ impl Catalog {
         }
     }
 
+    fn usable(&self, id: &str) -> bool {
+        match self {
+            Self::Groq(models) => groq_models::is_available(models, id),
+            Self::OpenRouter(models) => jev::catalog_fit(models, id) == jev::CatalogFit::Usable,
+            Self::Manual => false,
+        }
+    }
+
     fn replacement(
         &self,
-        config: &Config,
+        tiers: &jev::TierModels,
         judgment: &jev::Judgment,
+        pinned: &str,
         failed: &str,
     ) -> Option<jev::RouteChoice> {
-        let tiers = match self {
-            Self::Groq(_) => &config.groq_jev_models,
-            Self::OpenRouter(_) => &config.jev_tier_models(),
-            Self::Manual => return None,
-        };
-        jev::replacement(
-            judgment,
-            tiers,
-            &config.active_model_id(),
-            failed,
-            |id| match self {
-                Self::Groq(models) => groq_models::is_available(models, id),
-                Self::OpenRouter(models) => jev::catalog_fit(models, id) == jev::CatalogFit::Usable,
-                Self::Manual => false,
-            },
-        )
+        jev::replacement(judgment, tiers, pinned, failed, |id| self.usable(id))
     }
 
     fn prompt(
@@ -223,6 +248,7 @@ mod tests {
             cost_usd: None,
         };
         config.llm_provider = LlmProvider::Groq;
+        config.groq_jev_routing = true;
         config.groq_model = "openai/gpt-oss-20b".into();
         config.groq_jev_models.code = config.groq_model.clone();
         config.groq_jev_models.code_hard = "openai/gpt-oss-120b".into();
@@ -231,8 +257,12 @@ mod tests {
                 {"id": "openai/gpt-oss-20b"}, {"id":"openai/gpt-oss-120b","active":active}
             ]))
             .unwrap();
-            let next =
-                Catalog::Groq(models.into()).replacement(&config, &judgment, &config.groq_model);
+            let next = Catalog::Groq(models.into()).replacement(
+                &config.active_jev_tiers().unwrap(),
+                &judgment,
+                &config.active_model_id(),
+                &config.groq_model,
+            );
             assert_eq!(
                 next.map(|r| r.model),
                 active.then(|| config.groq_jev_models.code_hard.clone())
@@ -240,6 +270,7 @@ mod tests {
         }
 
         config.llm_provider = LlmProvider::OpenRouter;
+        config.jev_routing = true;
         config.openrouter_model = "provider/small".into();
         config.jev_model_code = config.openrouter_model.clone();
         config.jev_model_code_hard = "provider/large".into();
@@ -253,15 +284,48 @@ mod tests {
                 prompt_price: None,
                 completion_price: None,
             }]);
-            let next = models.replacement(&config, &judgment, &config.openrouter_model);
+            let next = models.replacement(
+                &config.active_jev_tiers().unwrap(),
+                &judgment,
+                &config.active_model_id(),
+                &config.openrouter_model,
+            );
             assert_eq!(
                 next.map(|r| r.model),
                 supports_tools.then(|| config.jev_model_code_hard.clone())
             );
         }
         assert!(Catalog::Manual
-            .replacement(&config, &judgment, "failed")
+            .replacement(
+                &config.active_jev_tiers().unwrap(),
+                &judgment,
+                &config.active_model_id(),
+                "failed"
+            )
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn matching_tiers_and_fallback_need_no_reassessment_or_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::load_in(dir.path().into(), false).unwrap();
+        config.llm_provider = LlmProvider::OpenRouter;
+        config.jev_routing = true;
+        config.openrouter_model = "shared".into();
+        config.jev_model_prep = "shared".into();
+        config.jev_model_code = "shared".into();
+        config.jev_model_code_hard = "shared".into();
+        config.jev_model_quick = "shared".into();
+        let (catalog, next) = Catalog::reroute(
+            &config,
+            &Conversation::new("system"),
+            &config.active_jev_tiers().unwrap(),
+            "shared",
+            false,
+        )
+        .await;
+        assert!(matches!(catalog, Catalog::Manual));
+        assert!(next.unwrap().is_none());
     }
 
     #[tokio::test]

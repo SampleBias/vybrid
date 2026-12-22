@@ -347,6 +347,8 @@ impl Sandbox {
             .env_remove("VYBRID_UT_MAX_REPAIRS")
             .env_remove("VYBRID_VERIFIER_TIMEOUT_SECS")
             .env_remove("VYBRID_MAX_TOOL_ROUNDS")
+            .env_remove("VYBRID_PRELOAD_READS")
+            .env_remove("VYBRID_PROJECT_ROOT")
             .stdin(Stdio::null());
         // Rustup finds its toolchains through the home directory replaced above.
         if let Some(real_home) = std::env::var_os("HOME").map(PathBuf::from) {
@@ -1335,6 +1337,339 @@ fn a_failed_repair_turn_reports_no_earlier_evaluation() {
     assert!(lifecycle["reasons"]
         .to_string()
         .contains("the implementer turn failed"));
+}
+
+#[test]
+fn interactive_prompt_keeps_all_tools_and_loads_guidance_only_on_request() {
+    let sandbox = Sandbox::new();
+    let provider = Provider::start(
+        vec![
+            Reply::Text("Hello."),
+            Reply::Tool("explain_rust_diagnostic", json!({"code_or_topic": "cargo"})),
+            Reply::Text("Use cargo check."),
+        ],
+        vec![],
+    );
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Hello\nShow the Cargo reference.\nexit\n",
+    );
+    assert!(output.status.success());
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 3);
+    let first = &requests[0];
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    // Byte budgets are deterministic across providers. The original empty
+    // session sent over 22 KiB of system text and tool definitions.
+    assert!(
+        system.len() < 2_000,
+        "system prompt grew to {} bytes",
+        system.len()
+    );
+    let schemas = first["tools"].to_string();
+    assert!(
+        schemas.len() < 7_500,
+        "tool schemas grew to {} bytes",
+        schemas.len()
+    );
+    assert_eq!(tool_names(first).len(), 21);
+    let required = |name: &str| {
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == name)
+            .unwrap()["function"]["parameters"]["required"]
+            .clone()
+    };
+    assert_eq!(
+        required("edit_file"),
+        json!(["path", "original_snippet", "new_snippet"])
+    );
+    assert_eq!(required("create_file"), json!(["path", "content"]));
+    assert_eq!(required("create_multiple_files"), json!(["files"]));
+    assert!(!system.contains("<available_skills>"));
+    assert!(!system.contains(vybrid::rust_agent_reference::RUST_CARGO_QUICKREF));
+    for request in &requests[1..] {
+        assert_eq!(request["tools"], first["tools"]);
+        assert_eq!(request["messages"][0], first["messages"][0]);
+    }
+    let result = last_message(&requests[2]);
+    assert_eq!(result["role"], "tool");
+    assert!(result["content"]
+        .as_str()
+        .unwrap()
+        .contains(vybrid::rust_agent_reference::RUST_CARGO_QUICKREF));
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_reads_tracked_working_files_up_front_without_rewriting_the_task_or_tool_prefix() {
+    let sandbox = Sandbox::with_crate(true);
+    let current = format!("// local change\n{BASELINE_LIB}");
+    std::fs::write(sandbox.project.join("src/lib.rs"), &current).unwrap();
+    let provider = Provider::start(
+        vec![
+            Reply::Tool(
+                "edit_file",
+                json!({
+                    "path": "src/lib.rs", "original_snippet": "a.max(b)", "new_snippet": "b.max(a)"
+                }),
+            ),
+            Reply::Text("Swapped."),
+            Reply::Text("Confirmed."),
+        ],
+        vec![],
+    );
+    let task = "Read src/lib.rs and Cargo.toml. Swap the arguments.";
+    let metrics = sandbox.root.join("metrics.jsonl");
+    let output = run_with_input(
+        sandbox
+            .command(Some(&provider))
+            .env("VYBRID_METRICS_FILE", &metrics)
+            .env("VYBRID_GATES", "check"),
+        &format!("{task}\nRead src/lib.rs. What changed?\nexit\n"),
+    );
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("gates: check pass"));
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 3);
+    let initial = requests[0]["messages"].as_array().unwrap();
+    assert_eq!(initial[initial.len() - 3]["content"], task);
+    let read = &initial[initial.len() - 2]["tool_calls"][0];
+    assert_eq!(read["function"]["name"], "read_multiple_files");
+    let files = last_message(&requests[0]);
+    assert_eq!(files["role"], "tool");
+    assert_eq!(files["tool_call_id"], read["id"]);
+    let data = files["content"].as_str().unwrap();
+    assert!(data.contains(&current) && data.contains("[package]"));
+    assert!(!user_text(&requests[0]).contains("local change"));
+    assert_eq!(last_message(&requests[1])["role"], "tool");
+    let changed = current.replace("a.max(b)", "b.max(a)");
+    assert_eq!(sandbox.lib(), changed);
+    let latest = last_message(&requests[2]);
+    assert_ne!(latest["tool_call_id"], read["id"]);
+    assert!(latest["content"].as_str().unwrap().contains(&changed));
+    for pair in requests.windows(2) {
+        assert_eq!(pair[1]["tools"], pair[0]["tools"]);
+        assert!(pair[1]["messages"]
+            .as_array()
+            .unwrap()
+            .starts_with(pair[0]["messages"].as_array().unwrap()));
+    }
+    let log = std::fs::read_to_string(metrics).unwrap();
+    assert!(!log.contains("src/lib.rs") && !log.contains("local change"));
+    let events: Vec<Value> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let counts = |event: &str, key: &str| {
+        events
+            .iter()
+            .filter(|row| row["event"] == event)
+            .map(|row| row[key].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts("file_context", "files"), [2, 1]);
+    assert_eq!(counts("task", "requests"), [2, 1]);
+    assert_eq!(counts("task", "tool_calls"), [1, 0]);
+    assert!(events
+        .iter()
+        .filter(|row| row["event"] == "task")
+        .all(|row| row["interactive_chat"] == true
+            && row["incomplete_requests"] == 0
+            && row["tool_failures"] == 0));
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_reuses_an_unchanged_visible_read_for_a_direct_edit_and_groups_remaining_checks() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            Reply::Text("It returns the larger value."),
+            Reply::Tool(
+                "edit_file",
+                json!({
+                    "path": "src/lib.rs", "original_snippet": "a.max(b)", "new_snippet": "a.min(b)"
+                }),
+            ),
+            Reply::Text("Updated."),
+        ],
+        vec![],
+    );
+    let task =
+        "Change the comparison in src/lib.rs from max to min. Run cargo check and cargo test.";
+    let output = run_with_input(
+        sandbox.command(Some(&provider)).env("VYBRID_GATES", "off"),
+        &format!("Read Cargo.toml and src/lib.rs. What does larger return?\n{task}\nexit\n"),
+    );
+    assert!(output.status.success());
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(last_message(&requests[0])["role"], "tool");
+    // The previous file body is still in the request. Avoid attaching it twice.
+    let edit = &requests[1];
+    assert_eq!(last_message(edit)["content"], task);
+    assert_eq!(edit["messages"].to_string().matches("a.max(b)").count(), 1);
+    assert_eq!(sandbox.lib(), BASELINE_LIB.replace("a.max(b)", "a.min(b)"));
+    let result = last_message(&requests[2])["content"].as_str().unwrap();
+    assert!(result.contains("Successfully edited") && result.contains("independent checks"));
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_read_shortcut_falls_back_for_mixed_skipped_and_disabled_reads() {
+    let sandbox = Sandbox::with_crate(true);
+    std::fs::write(sandbox.project.join("private.rs"), "untracked contents").unwrap();
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+            Reply::Text("Read via tool."),
+            Reply::Text("Disabled."),
+            Reply::Text("Headless."),
+        ],
+        vec![],
+    );
+    let task = "Read src/lib.rs. Describe it.";
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Read src/lib.rs and private.rs. Describe them.\nexit\n",
+    );
+    assert!(output.status.success());
+    let disabled = run_with_input(
+        sandbox
+            .command(Some(&provider))
+            .env("VYBRID_PRELOAD_READS", "off"),
+        &format!("{task}\nexit\n"),
+    );
+    assert!(disabled.status.success());
+    let metrics = sandbox.root.join("headless-metrics.jsonl");
+    let headless = run(sandbox
+        .command(Some(&provider))
+        .env("VYBRID_METRICS_FILE", &metrics)
+        .args(["run", task]));
+    assert!(headless.status.success());
+    let log = std::fs::read_to_string(metrics).unwrap();
+    let task_event = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["event"] == "task")
+        .unwrap();
+    assert_eq!(task_event["interactive_chat"], false);
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 4);
+    for request in [&requests[0], &requests[2], &requests[3]] {
+        assert_eq!(last_message(request)["role"], "user");
+        let messages = request["messages"].to_string();
+        assert!(!messages.contains("untracked contents") && !messages.contains("a.max(b)"));
+    }
+    assert!(last_message(&requests[1])["content"]
+        .as_str()
+        .unwrap()
+        .contains("a.max(b)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn chat_respects_read_and_context_budgets_without_partial_or_orphaned_files() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(vec![Reply::Text("OK."), Reply::Text("OK.")], vec![]);
+    let large = "// repeated line\n".repeat(200);
+    for path in ["src/lib.rs", "Cargo.toml"] {
+        std::fs::write(sandbox.project.join(path), &large).unwrap();
+    }
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Read src/lib.rs and Cargo.toml.\nexit\n",
+    );
+    assert!(output.status.success());
+    let output = run_with_input(
+        sandbox
+            .command(Some(&provider))
+            .env("VYBRID_GROQ_CONTEXT_TOKEN_BUDGET", "1000"),
+        "Read src/lib.rs.\nexit\n",
+    );
+    assert!(output.status.success());
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| matches!(message["role"].as_str(), Some("system" | "user"))));
+        assert!(!user_text(&request).contains("repeated line"));
+    }
+}
+
+#[test]
+fn chat_gets_a_live_index_on_first_lookup_and_contents_when_saving() {
+    let sandbox = Sandbox::with_crate(false);
+    let path = sandbox.project.join("index.md");
+    #[cfg(unix)]
+    {
+        // Project discovery must not follow loops or include external names.
+        std::fs::write(sandbox.home.join("external.rs"), "").unwrap();
+        std::os::unix::fs::symlink(&sandbox.home, sandbox.project.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&sandbox.project, sandbox.project.join("loop")).unwrap();
+    }
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("read_project_index", json!({})),
+            Reply::Text("The entry point is src/lib.rs."),
+            Reply::Tool("generate_project_index", json!({})),
+            Reply::Text("Saved the index."),
+        ],
+        vec![],
+    );
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Locate the library using the project index.\nexit\n",
+    );
+    assert!(output.status.success());
+    assert!(!path.exists());
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Generate the index and list the sources.\nexit\n",
+    );
+    assert!(output.status.success());
+    let saved = std::fs::read_to_string(path).unwrap();
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 4);
+    for index in [1, 3] {
+        let result = last_message(&requests[index]);
+        assert_eq!(result["role"], "tool");
+        let content = result["content"].as_str().unwrap();
+        assert!(content.contains("src/lib.rs") && content.contains("Cargo.toml"));
+        assert!(!content.contains("external.rs"));
+    }
+    assert!(last_message(&requests[3])["content"]
+        .as_str()
+        .unwrap()
+        .ends_with(&saved));
+}
+
+#[test]
+fn interactive_prompt_preserves_skill_metadata_without_loading_the_body() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.home.join(".vybrid/skills/example");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: example\ndescription: Example skill\n---\nPrivate body marker\n",
+    )
+    .unwrap();
+    let provider = Provider::start(vec![Reply::Text("Hello.")], vec![]);
+    let output = run_with_input(&mut sandbox.command(Some(&provider)), "Hello\nexit\n");
+    assert!(output.status.success());
+    let requests = provider.requests(Agent::Implementer);
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("read_file"));
+    assert!(system.contains("<name>example</name>"));
+    assert!(system.contains("Example skill"));
+    assert!(system.contains("SKILL.md"));
+    assert!(!system.contains("Private body marker"));
 }
 
 #[test]

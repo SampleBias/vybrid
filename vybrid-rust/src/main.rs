@@ -20,6 +20,8 @@ mod project_context;
 mod project_docs;
 mod project_index;
 mod recovery;
+#[cfg(unix)]
+mod requested_files;
 mod role;
 mod rust_agent_reference;
 mod shell;
@@ -204,6 +206,7 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         output_store: tools::output::ToolOutputStore::new(config.progress_dir.clone()),
         task_id: None,
         role: AgentRole::Implementer,
+        interactive_chat: false,
     };
     let lifecycle_settings = lifecycle::Settings::from_env().unwrap_or_else(|message| {
         ui::print_error(&format!("{message}. Using the default lifecycle settings."));
@@ -472,6 +475,7 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         };
 
+        tool_runtime.interactive_chat = ut_task.is_none();
         let mut turn_context = TurnContext {
             config: &config,
             conversation: &mut conversation,
@@ -560,9 +564,12 @@ async fn run_turn(
     options: TurnOptions,
 ) -> TurnReport {
     let config = ctx.config;
-    // Add user message with lightweight project context and the memory index only.
+    let task_metrics = metrics::TaskMetrics::for_turn(ctx.tool_runtime.interactive_chat);
     if let Some(project) = ctx.project {
-        let context = inject_project_context("", project.docs, project.store);
+        let mut context = inject_project_context("", project.docs, project.store);
+        if ctx.tool_runtime.interactive_chat {
+            context.push_str("\n\nBatch independent tools in one reply. For example, request cargo check and cargo test together as two run_cargo calls. Wait for results before dependent actions.");
+        }
         if ctx.conversation.set_context_snapshot(
             "project",
             &format!("[Vybrid project context snapshot]\n{context}"),
@@ -573,22 +580,37 @@ async fn run_turn(
     ctx.conversation.add_task_message(input);
     if let Some(project) = ctx.project {
         record_latest_memory_message(project.store, ctx.conversation);
+        // Keep file data separate from the pinned task, Jev inputs and transcript.
+        #[cfg(unix)]
+        if ctx.tool_runtime.interactive_chat && config.preload_reads {
+            requested_files::attach(
+                input,
+                ctx.conversation,
+                ctx.tool_runtime.role,
+                config.context_token_budget,
+                &task_metrics,
+            )
+            .await;
+        }
     }
-
     // Process with AI
     let mut turn_state = TurnState::new(config);
     turn_state.interactive = options.interactive;
     if let Some(max_rounds) = options.max_rounds {
         turn_state.max_rounds = max_rounds;
     }
-    let task_metrics = metrics::TaskMetrics::new();
     ctx.tool_runtime.task_id = Some(task_metrics.id.clone());
     let mut task_client = client.with_task_id(&task_metrics.id);
     let pinned = pinned_turn(ctx.tool_runtime);
+    let tiers = if pinned {
+        None
+    } else {
+        config.active_jev_tiers()
+    };
     let groq_catalog = if !pinned && matches!(config.llm_provider, LlmProvider::Groq) {
         let api_key = config.groq_api_key.as_deref().unwrap_or("");
         let cached = groq_models::models_for_turn(api_key);
-        if cached.is_none() && (config.jev_enabled() || config.compound_enabled) {
+        if cached.is_none() && (tiers.is_some() || config.compound_enabled) {
             let mut spinner = ui::SpinnerGuard::status("models");
             let catalog = groq_models::fetch_models(api_key, false).await.ok();
             spinner.finish().await;
@@ -599,11 +621,12 @@ async fn run_turn(
     } else {
         None
     };
-    if !pinned && config.jev_enabled() {
+    if let Some(tiers) = tiers {
         task_client = route_cloud_turn(
             config,
             ctx.conversation,
             task_client,
+            &tiers,
             groq_catalog.as_deref(),
         )
         .await;
@@ -671,46 +694,36 @@ fn turn_tools(runtime: &ToolRuntime) -> &'static [Tool] {
     tools
 }
 
-/// Initial Jev decision. A completion limit can trigger one reassessment.
+/// Resolve the initial model. A completion limit can trigger one reassessment.
 async fn route_cloud_turn(
     config: &Config,
     conversation: &Conversation,
     client: GroqClient,
+    tiers: &jev::TierModels,
     groq_catalog: Option<&[GroqModel]>,
 ) -> GroqClient {
-    let mut spinner = ui::SpinnerGuard::status("jev");
-    let latest = conversation.latest_task_text().unwrap_or_default();
-    let previous = conversation.previous_task_text();
+    let direct = tiers.shared_model().is_some();
+    let mut spinner = ui::SpinnerGuard::status(if direct { "models" } else { "jev" });
+    let (latest, previous) = if direct {
+        (String::new(), None)
+    } else {
+        (
+            conversation.latest_task_text().unwrap_or_default(),
+            conversation.previous_task_text(),
+        )
+    };
     let api_key = config.openrouter_api_key.as_deref().unwrap_or("");
     let routed = if matches!(config.llm_provider, LlmProvider::Groq) {
-        jev::classify_turn(
-            api_key,
-            &latest,
-            previous.as_deref(),
-            &config.groq_jev_models,
-            client.model(),
-        )
-        .await
-        .map(|choice| jev::apply_groq_catalog(choice, groq_catalog, client.model()))
+        jev::classify_turn(api_key, &latest, previous.as_deref(), tiers, client.model())
+            .await
+            .map(|choice| jev::apply_groq_catalog(choice, groq_catalog, client.model()))
     } else {
-        jev::route_turn(
-            api_key,
-            &latest,
-            previous.as_deref(),
-            &config.jev_tier_models(),
-            client.model(),
-        )
-        .await
+        jev::route_turn(api_key, &latest, previous.as_deref(), tiers, client.model()).await
     };
     spinner.finish().await;
     match routed {
         Ok(choice) => {
-            let line = style(choice.status_line());
-            if choice.is_fallback() {
-                println!("{}", line.yellow());
-            } else {
-                println!("{}", line.dim());
-            }
+            print_route(tiers, &choice);
             client.with_model(choice.model)
         }
         Err(error) => {
@@ -725,6 +738,23 @@ async fn route_cloud_turn(
             );
             client
         }
+    }
+}
+
+fn print_route(tiers: &jev::TierModels, choice: &jev::RouteChoice) {
+    if choice.is_fallback() {
+        let line = if tiers.shared_model().is_some() {
+            format!(
+                "fallback → {} ({})",
+                choice.model,
+                choice.note.unwrap_or("shared model unavailable")
+            )
+        } else {
+            choice.status_line()
+        };
+        println!("{}", style(line).yellow());
+    } else {
+        println!("{}", style(choice.status_line()).dim());
     }
 }
 
@@ -1701,14 +1731,12 @@ async fn process_ai_response(
             results
         };
 
-        for (tool_call, result) in executable.iter().zip(results) {
+        for (index, (tool_call, result)) in executable.iter().zip(results).enumerate() {
+            let wrote = result.as_ref().is_ok_and(ToolOutcome::success)
+                && tool_edits_files(&tool_call.function.name, &tool_call.function.arguments);
+            turn.edited |= wrote;
             match &result {
                 Ok(outcome) => {
-                    turn.edited |= outcome.success()
-                        && tool_edits_files(
-                            &tool_call.function.name,
-                            &tool_call.function.arguments,
-                        );
                     ui::print_tool_result(&tool_call.function.name, outcome.success());
                     // Show brief output for some tools
                     if tool_call.function.name == "execute_bash_command"
@@ -1739,6 +1767,17 @@ async fn process_ai_response(
             // The tool result already has a bounded presentation and exact
             // retrieval location. Do not shorten fresh evidence a second time.
             let mut history_result = result_str;
+            // Put the reminder at the transition to verification. It only
+            // suggests grouping calls, never runs commands from user text.
+            if wrote
+                && tool_runtime.interactive_chat
+                && index + 1 == executable.len()
+                && conversation
+                    .latest_task_text()
+                    .is_some_and(|task| mentions_multiple_checks(&task))
+            {
+                history_result.push_str("\n[Vybrid] If multiple independent checks remain, issue their run_cargo calls together in one response. Respect user limits and dependencies.");
+            }
             if let Some(nudge) = record_tool_call_repetition(
                 &mut turn.repeated_tool_calls,
                 &tool_call.function.name,
@@ -1773,6 +1812,15 @@ async fn process_ai_response(
     }
 
     Ok(())
+}
+
+fn mentions_multiple_checks(input: &str) -> bool {
+    let task = input.to_ascii_lowercase();
+    ["cargo check", "cargo test", "cargo clippy"]
+        .iter()
+        .filter(|command| task.contains(**command))
+        .nth(1)
+        .is_some()
 }
 
 fn request_messages_for_route<'a>(
@@ -1909,94 +1957,16 @@ fn inject_project_docs(user_message: &str, project_docs: &ProjectDocs) -> String
     }
 }
 
-/// Get the system prompt for agent mode
+/// Keep the prefix stable. Tool schemas carry the argument contracts and
+/// explain_rust_diagnostic serves the longer Rust references on demand.
 fn build_system_prompt(skills: &SkillRegistry) -> String {
-    let skills_block = skills.prompt_block();
-    let skills_policy = if skills_block.is_empty() {
-        "SKILLS POLICY:\n1. No skills are currently loaded. Users can add skills under ~/.vybrid/skills/ or .vybrid/skills/ (see /skills path).\n2. Skills follow the Agent Skills standard: directories with SKILL.md files.\n".to_string()
-    } else {
-        format!(
-            "SKILLS POLICY:\n1. Available skills are listed below by name and description only (progressive disclosure).\n2. When a task matches a skill description, load full instructions with read_file on the skill location path before acting.\n3. Skill scripts and assets use paths relative to the skill directory.\n4. Users can force-load a skill with /skill:name or /skills load name.\n\n{skills_block}\n"
-        )
-    };
-
-    format!(
-        r#"You are Vybrid, an elite Rust coding agent. Your job is to solve software engineering tasks with compiler-aware Rust judgment, careful file inspection, and verified edits.
-
-RUST OPERATING POLICY:
-1. For unfamiliar Rust projects, inspect crate shape first with `rust_project_snapshot`, `cargo_metadata`, `Cargo.toml`, and nearby modules.
-2. Understand ownership, borrowing, lifetimes, trait bounds, enums, async constraints, and error boundaries before editing.
-3. Prefer small, reversible edits that address the root cause; avoid speculative rewrites.
-4. Use `run_cargo` for Rust build/test/lint loops. Use `diagnostic_format: "json"` when compiler diagnostics are important or output is noisy.
-5. Fix primary compiler errors before warnings; rustc ordering and spans are authoritative.
-6. After changes, verify with `cargo check`, then `cargo test` or `cargo clippy` when appropriate.
-7. Explain Rust trade-offs at the user's requested depth; be concrete about ownership, trait, enum, lifetime, and async reasoning.
-8. Only create task/docs scaffolding when the user asks for project scaffolding or the target repository already follows that workflow.
-
-PROJECT NAVIGATION POLICY:
-1. Treat paths as project-root-relative unless the user gives an absolute path. Never concatenate absolute and relative project paths.
-2. Before broad exploration of an unfamiliar or large project, read `index.md` with `read_project_index`. If it is missing or stale, use `generate_project_index` instead of repeated broad `ls`, glob, or full-file reads.
-3. Use paths exactly as listed in `index.md` or tool output. Prefer targeted `read_file` line ranges, `rust_project_snapshot`, and narrow `enhanced_grep` calls.
-
-SKEPTICAL MEMORY POLICY:
-1. Treat `MEMORY.md` as a compact index of pointers, not as authoritative truth.
-2. Read memory topics only when the index suggests they are relevant to the current task.
-3. Search raw transcripts only for specific identifiers, file paths, symbols, or error codes; never load or summarize transcripts wholesale.
-4. Before acting on remembered paths, symbols, commands, dependencies, or behavior, verify them against live project tools such as `read_file`, `enhanced_grep`, `rust_project_snapshot`, `cargo_metadata`, or compiler output.
-5. autoDream may consolidate completed-session transcripts into `topics/autodream.md` after idle gates pass; treat that topic as a compressed hint layer and verify it like any other memory.
-
-{}
-RUST CARGO QUICK REFERENCE:
-{}
-
-COMPILE / FIX LOOP:
-{}
-
-COMMON RUST DIAGNOSTICS:
-{}
-
-RUST REVIEW HEURISTICS:
-{}
-
-Available tools:
-- read_file, read_multiple_files: Read file contents
-- create_file, create_multiple_files: Create or overwrite files
-- edit_file: Make precise edits using snippet replacement
-- run_cargo: Run Cargo (check, build, test, clippy, fmt, doc, …) with structured argv — preferred for Rust projects over raw shell when invoking cargo
-- rust_project_snapshot, cargo_metadata: Inspect Rust workspace/package layout before editing
-- explain_rust_diagnostic: Explain rustc error codes and Rust topics such as ownership, traits, enums, lifetimes, and async Send
-- rust_lsp_query: Use connected rust-analyzer LSP for status, diagnostics, hover, definition, references, symbols, completions, code actions, and formatting edits. Always pass an `operation` string, for example {{"operation":"status"}} or {{"operation":"diagnostics","file_path":"src/main.rs"}}
-- read_project_index, generate_project_index: Read or generate compact `index.md` navigation context before broad project discovery
-- list_memory_topics, read_memory_topic, search_memory_transcripts: Use the three-layer memory system sparingly; memory results are hints and must be verified against live project state before acting
-- execute_bash_command: Run shell commands (rustup, system packages, non-cargo scripts)
-- enhanced_grep: Search files with regex patterns
-- google_search: Search for information online
-- create_project_structure: Initialize project files
-- get_current_todo_items: List incomplete tasks
-- mark_todo_complete: Mark a task as done
-
-TOOL CALL SAFETY:
-1. Every tool call argument payload must be valid JSON. Escape quotes, backslashes, and newlines inside strings.
-2. Keep edit/create tool payloads small. For large files, large patches, or many replacements, split the change into several tool calls or describe the patch as text first.
-3. Prefer read_file/enhanced_grep before editing, then use the smallest exact snippet replacement that proves the intended change.
-4. If a tool call is rejected for invalid JSON or schema mismatch, retry with simpler arguments instead of repeating the same payload.
-5. File reads are metadata-cached within a session. If a repeated read says `cache: hit`, treat it as the unchanged file content from the previous read.
-6. Large tool results may be offloaded to disk with a preview and `Full result` path. Use `read_file` on that path only when exact omitted content is needed.
-
-Guidelines:
-1. Read project files before editing to understand context
-2. Use precise snippet matching for edits
-3. On Rust projects, use run_cargo for compile/test/lint iteration; read compiler diagnostics before fixing
-4. Explain what you're doing and why
-5. Be thorough in analysis and recommendations
-
-IMPORTANT: Be efficient and thorough. If the user asks for implementation, proceed with the smallest verified changes that satisfy the request."#,
-        skills_policy,
-        crate::rust_agent_reference::RUST_CARGO_QUICKREF,
-        crate::rust_agent_reference::RUST_COMPILE_FIX_LOOP,
-        crate::rust_agent_reference::RUST_DIAGNOSTICS_HINTS,
-        crate::rust_agent_reference::RUST_REVIEW_HEURISTICS,
-    )
+    let mut prompt = crate::rust_agent_reference::RUST_AGENT_PROMPT.to_owned();
+    let available = skills.prompt_block();
+    if !available.is_empty() {
+        prompt.push_str("\n\nBefore acting on a matching skill, read its instructions with read_file at the listed location. Resolve its scripts and assets relative to its directory.\n");
+        prompt.push_str(&available);
+    }
+    prompt
 }
 
 /// Show available tools
