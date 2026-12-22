@@ -59,6 +59,8 @@ vybrid
 
 For a task without interactive prompts: `vybrid run "Fix the failing build"`.
 
+If a response hits its output limit, Vybrid discards unfinished tool calls and keeps completed work. With Jev enabled, it asks Jev once per turn for a different model on the same provider. If routing is off, unavailable, or the replacement also hits the limit, you can choose another model for this turn or stop. For LM Studio, enter the ID of another loaded model. Your saved settings stay unchanged. Headless runs never prompt and get at most one recovery attempt per turn.
+
 ### Work with a mesh
 
 Vybrid 1.1.3 introduces mesh sessions. Start Vybrid inside a trusted Git checkout with a Cargo workspace. For a new project, enter `/gitinit` first. Use a Linux desktop with Rust Analyzer and a terminal that opens separate windows. Vybrid uses Foot on Wayland when installed at `/usr/bin/foot`, otherwise it tries `xdg-terminal-exec`. A custom launcher can be set with `VYBRID_MESH_TERMINAL`. Supply an absolute executable path that launches the given argument vector in a new window, preserving its working directory and environment.

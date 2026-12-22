@@ -61,18 +61,43 @@ fn elapsed(seconds: u64) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn rows(v: &View, selected: usize, inspect: bool, width: usize) -> Vec<(Color, String)> {
+fn header(online: usize, seconds: u64, width: usize, available: usize) -> Vec<(Color, String)> {
+    #[rustfmt::skip]
+    const VYBRID: &[&str] = &[
+        " ┓┏  ┓   • ┓",
+        " ┃┃┓┏┣┓┏┓┓┏┫",
+        " ┗┛┗┫┗┛┛ ┗┗┻",
+        "    ┛",
+    ];
+    const PLAIN: &[&str] = &["       ", " VYBRID", "       "];
+    const MESH: [&str; 3] = ["┳┳┓   ┓", "┃┃┃┏┓┏┣┓", "┛ ┗┗ ┛┛┗"];
+    let status = format!(
+        "Primary    {online}/5 online    UT on    {}",
+        elapsed(seconds)
+    );
+    for brand in [VYBRID, PLAIN] {
+        if available < brand.len()
+            || brand[1].width() + MESH[1].width() + 6 + status.width() > width
+        {
+            continue;
+        }
+        let mut lines = vec![
+            (ACCENT, format!("{}   {}", brand[0], MESH[0])),
+            (ACCENT, format!("{}   {}   {status}", brand[1], MESH[1])),
+            (ACCENT, format!("{}   {}", brand[2], MESH[2])),
+        ];
+        if let Some(&tail) = brand.get(3) {
+            lines.push((ACCENT, tail.to_owned()));
+        }
+        return lines;
+    }
+    vec![(ACCENT, format!(" VYBRID   MESH   {status}"))]
+}
+
+fn body_rows(v: &View, selected: usize, inspect: bool, width: usize) -> Vec<(Color, String)> {
     let width = width.min(140);
-    let mut lines = Vec::new();
     let short = width < 76;
-    lines.push((
-        ACCENT,
-        format!(
-            " VYBRID   MESH   Primary    {}/5 online    UT on    {}",
-            v.online(),
-            elapsed(v.started.elapsed().as_secs())
-        ),
-    ));
+    let mut lines = Vec::new();
     lines.push((
         MINT,
         format!(" {}   •   Rust Analyzer {}", v.state(), v.lsp),
@@ -316,7 +341,7 @@ impl Dashboard {
         let (width, height) = terminal::size()?;
         let width = usize::from(width.saturating_sub(1));
         let height = usize::from(height);
-        let mut lines = rows(v, self.selected, self.inspect, width);
+        let content_height = height.saturating_sub(3);
         let hint = match &self.mode {
             Mode::Browse if width < 76 => " ↑↓  Enter  g guide  p pause  r retry  q back".into(),
             Mode::Browse => {
@@ -326,8 +351,8 @@ impl Dashboard {
             Mode::Reassign => " Transfer to ready agent 1–5   Esc back".into(),
             Mode::Confirm(_, label) => format!(" {label}   y confirm / n back"),
         };
-        if height < 15 {
-            lines = std::iter::once((MINT, format!(" {}/5  {}  UT on", v.online(), v.state())))
+        let mut lines = if height < 15 {
+            std::iter::once((MINT, format!(" {}/5  {}  UT on", v.online(), v.state())))
                 .chain(v.workers.iter().map(|w| {
                     (
                         if w.slot == self.selected {
@@ -344,9 +369,18 @@ impl Dashboard {
                         ),
                     )
                 }))
-                .collect();
-        }
-        lines.resize(height.saturating_sub(3), (TEXT, String::new()));
+                .collect()
+        } else {
+            let mut body = body_rows(v, self.selected, self.inspect, width);
+            // Use only spare rows for art so inspection and status stay visible.
+            let available = content_height.saturating_sub(body.len());
+            body.splice(
+                ..0,
+                header(v.online(), v.started.elapsed().as_secs(), width, available),
+            );
+            body
+        };
+        lines.resize(content_height, (TEXT, String::new()));
         lines.push((WARN, format!(" {}", self.notice)));
         lines.push((
             MUTED,
@@ -475,6 +509,34 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wordmark_keeps_status_visible_and_falls_back_in_tight_spaces() {
+        for (width, available, rows, offset) in [(65, 4, 4, 15), (60, 4, 3, 10), (79, 3, 3, 10)] {
+            let art = header(5, 72, width, available);
+            assert_eq!(art.len(), rows);
+            if rows == 4 {
+                assert_eq!(art[3], (ACCENT, "    ┛".to_owned()));
+            }
+            for ((color, line), glyphs) in art.iter().zip(["┳┳┓   ┓", "┃┃┃┏┓┏┣┓", "┛ ┗┗ ┛┛┗"])
+            {
+                assert_eq!(*color, ACCENT);
+                assert_eq!(line.split_once(glyphs).unwrap().0.width(), offset);
+                assert!(line.width() <= width);
+            }
+            assert!(art[1]
+                .1
+                .ends_with("Primary    5/5 online    UT on    01:12"));
+        }
+        for compact in [header(5, 72, 56, 3), header(5, 72, 79, 2)] {
+            assert_eq!(compact.len(), 1);
+            assert_eq!(
+                compact[0].1,
+                " VYBRID   MESH   Primary    5/5 online    UT on    01:12"
+            );
+        }
+    }
+
     #[test]
     fn clipping_preserves_graphemes_and_strips_controls() {
         assert_eq!(fit("a界b", 3), "a界");

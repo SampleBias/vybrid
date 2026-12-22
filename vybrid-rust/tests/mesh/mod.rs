@@ -1152,12 +1152,14 @@ fn cancelling_during_planning_retains_completed_usage_and_counts_the_interruptio
     primary.finish();
 }
 
-#[test]
-fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() {
+fn interactive_pty<'a>(
+    sandbox: &'a Sandbox,
+    provider: &Provider,
+) -> (Primary<'a>, fs::File, impl FnMut(&[u8])) {
     use rustix::pty::{self, OpenptFlags};
     use rustix::termios::{tcsetwinsize, Winsize};
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-    let mut master = fs::File::from(pty::openpt(flags).unwrap());
+    let master = fs::File::from(pty::openpt(flags).unwrap());
     pty::grantpt(&master).unwrap();
     pty::unlockpt(&master).unwrap();
     let slave = fs::File::from(pty::ioctl_tiocgptpeer(&master, flags).unwrap());
@@ -1172,20 +1174,7 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     )
     .unwrap();
 
-    let sandbox = Sandbox::with_crate(true);
-    let provider = Provider::scripted(|agent, request| {
-        if user_text(request).contains("MESH CHAT") {
-            std::thread::sleep(Duration::from_millis(500));
-            return Some(Reply::Text("All five workers are ready."));
-        }
-        if user_text(request).contains("MESH ASSIGNMENT 1")
-            && !user_text(request).contains("Resume from control")
-        {
-            return Some(Reply::Text("BLOCKED INPUT Waiting for guidance."));
-        }
-        simple_response(agent, request)
-    });
-    let binary = sandbox.command(Some(&provider));
+    let binary = sandbox.command(Some(provider));
     // Claim only the new PTY, never the terminal running cargo test.
     let mut command = Command::new("setsid");
     command
@@ -1200,7 +1189,7 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     }
     let process = command
         .env("TERM", "xterm-256color")
-        .env("VYBRID_MESH_TERMINAL", Primary::adapter(&sandbox))
+        .env("VYBRID_MESH_TERMINAL", Primary::adapter(sandbox))
         .env("VYBRID_RUST_LSP_COMMAND", "missing-mesh-test-analyzer")
         .env("TOKIO_WORKER_THREADS", "2")
         .stdin(slave.try_clone().unwrap())
@@ -1209,10 +1198,6 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
         .spawn()
         .unwrap();
     drop(command);
-    let mut primary = Primary {
-        process,
-        sandbox: &sandbox,
-    };
     let mut reader = master.try_clone().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1224,7 +1209,7 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
         }
     });
     let mut pending = Vec::new();
-    let mut expect = |needle: &[u8]| {
+    let expect = move |needle: &[u8]| {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(n) = pending
@@ -1246,6 +1231,77 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
             );
         }
     };
+    (Primary { process, sandbox }, master, expect)
+}
+
+#[test]
+fn interactive_completion_limit_switches_only_this_turn_or_stops() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("read_file", json!({"file_path":"src/lib.rs"})),
+            Reply::Length("unfinished answer"),
+            Reply::Tool("read_file", json!({"file_path":"Cargo.toml"})),
+            Reply::Text("Recovered."),
+            Reply::Length("cancel me"),
+            Reply::Length("cut off again"),
+            Reply::Length("even the alternative hit its limit"),
+        ],
+        vec![],
+    );
+    let (_session, mut master, mut expect) = interactive_pty(&sandbox, &provider);
+    expect(b"You>");
+    master.write_all(b"Inspect the library.\r").unwrap();
+    expect(b"Different loaded LM Studio model ID");
+    master.write_all(b"alternate\r").unwrap();
+    expect(b"Recovered.");
+    expect(b"You>");
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2]["model"], "alternate");
+    assert_eq!(requests[3]["model"], "alternate");
+    assert_eq!(requests[2]["tools"], requests[1]["tools"]);
+    assert!(requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .starts_with(requests[1]["messages"].as_array().unwrap()));
+    assert!(!requests[2]["messages"]
+        .to_string()
+        .contains("unfinished answer"));
+
+    master.write_all(b"Stop this turn.\r").unwrap();
+    expect(b"Different loaded LM Studio model ID");
+    master.write_all(b"\r").unwrap();
+    expect(b"You>");
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[4]["model"], "scripted-model");
+
+    master.write_all(b"Try another task.\r").unwrap();
+    expect(b"Different loaded LM Studio model ID");
+    master.write_all(b"alternate\r").unwrap();
+    expect(b"VYBRID_MAX_COMPLETION_TOKENS");
+    expect(b"You>");
+    assert_eq!(provider.requests(Agent::Implementer).len(), 7);
+}
+
+#[test]
+fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() {
+    use rustix::termios::{tcsetwinsize, Winsize};
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::scripted(|agent, request| {
+        if user_text(request).contains("MESH CHAT") {
+            std::thread::sleep(Duration::from_millis(500));
+            return Some(Reply::Text("All five workers are ready."));
+        }
+        if user_text(request).contains("MESH ASSIGNMENT 1")
+            && !user_text(request).contains("Resume from control")
+        {
+            return Some(Reply::Text("BLOCKED INPUT Waiting for guidance."));
+        }
+        simple_response(agent, request)
+    });
+    let (mut primary, mut master, mut expect) = interactive_pty(&sandbox, &provider);
     expect(b"You>");
     master.write_all(b"/mesh\r").unwrap();
     expect(b"5/5 online");
@@ -1261,6 +1317,10 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     expect(b"/da");
     master.write_all(b"sh\r").unwrap();
     expect(b"\x1b[?1049h");
+    expect(" ┓┏  ┓   • ┓   ┳┳┓   ┓".as_bytes());
+    expect(" ┃┃┓┏┣┓┏┓┓┏┫   ┃┃┃┏┓┏┣┓   Primary    5/5 online".as_bytes());
+    expect(" ┗┛┗┫┗┛┛ ┗┗┻   ┛ ┗┗ ┛┛┗".as_bytes());
+    expect("    ┛".as_bytes());
     master.write_all(b"q").unwrap();
     expect(b"\x1b[?1049l");
     expect(b"You>");

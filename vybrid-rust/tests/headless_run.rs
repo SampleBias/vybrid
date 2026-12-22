@@ -94,6 +94,7 @@ mod tests {{
 
 enum Reply {
     Length(&'static str),
+    TruncatedTool(&'static str, Value),
     Deferred(Arc<std::sync::atomic::AtomicBool>, &'static str),
     Text(&'static str),
     Tool(&'static str, Value),
@@ -235,14 +236,18 @@ fn sse(reply: &Reply, number: usize) -> String {
     let (delta, finish) = match reply {
         Reply::Length(text) => (json!({"content": text}), "length"),
         Reply::Text(text) | Reply::Deferred(_, text) => (json!({"content": text}), "stop"),
-        Reply::Tool(name, arguments) => (
+        Reply::Tool(name, arguments) | Reply::TruncatedTool(name, arguments) => (
             json!({"tool_calls": [{
                 "index": 0,
                 "id": format!("call_{number}"),
                 "type": "function",
                 "function": {"name": name, "arguments": arguments.to_string()},
             }]}),
-            "tool_calls",
+            if matches!(reply, Reply::TruncatedTool(..)) {
+                "length"
+            } else {
+                "tool_calls"
+            },
         ),
         Reply::Stall(_) => unreachable!("a stalled request gets no reply"),
     };
@@ -588,6 +593,79 @@ fn a_provider_error_is_reported_and_exits_with_code_one() {
         .as_str()
         .is_some_and(|error| !error.is_empty()));
     assert_eq!(report["final_message"], Value::Null);
+}
+
+#[test]
+fn completion_limit_is_bounded_and_never_executes_a_cut_off_tool() {
+    let sandbox = Sandbox::with_crate(false);
+    let provider = Provider::start(
+        vec![
+            Reply::TruncatedTool(
+                "create_file",
+                json!({"path": "never.txt", "content": "unsent payload"}),
+            ),
+            Reply::Length("partial answer"),
+            Reply::Text("An unwanted third attempt."),
+        ],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--model", "pinned", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Write a note."));
+    assert_eq!(output.status.code(), Some(1));
+    let report = sandbox.report();
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("VYBRID_MAX_COMPLETION_TOKENS"));
+    assert_eq!(report["final_message"], Value::Null);
+    assert_eq!(report["ledger"]["tool_calls"], 0);
+    assert_eq!(report["ledger"]["total_tokens"], 2 * USAGE_PER_REQUEST);
+    assert!(!sandbox.project.join("never.txt").exists());
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r["model"] == "pinned"));
+    assert!(!requests[1]["messages"]
+        .to_string()
+        .contains("unsent payload"));
+    assert!(user_text(&requests[1]).contains("Write a note."));
+    assert!(last_message(&requests[1])["content"]
+        .as_str()
+        .unwrap()
+        .contains("one small complete tool call"));
+}
+
+#[test]
+fn a_smaller_final_response_keeps_progress_and_the_tool_limit() {
+    let sandbox = Sandbox::with_crate(false);
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("read_file", json!({"file_path": "src/lib.rs"})),
+            Reply::Length("unfinished draft"),
+            Reply::Text("Read the library."),
+        ],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--max-rounds", "1", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Inspect the crate."));
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(sandbox.report()["final_message"], "Read the library.");
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 3);
+    let retry = &requests[2];
+    assert!(retry["tools"].is_null());
+    let messages = retry["messages"].as_array().unwrap();
+    assert!(messages.starts_with(requests[1]["messages"].as_array().unwrap()));
+    assert!(!retry["messages"].to_string().contains("unfinished draft"));
+    assert!(last_message(retry)["content"]
+        .as_str()
+        .unwrap()
+        .contains("No tools"));
 }
 
 #[test]

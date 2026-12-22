@@ -251,15 +251,52 @@ pub async fn classify_turn(
     tiers: &TierModels,
     pinned: &str,
 ) -> Result<RouteChoice> {
-    let api_key = api_key.trim();
-    if api_key.is_empty() {
-        anyhow::bail!("OpenRouter API key is missing");
-    }
     let judgment = judge(api_key, &task_state(latest_task, previous_task)).await?;
     Ok(select_tier(&judgment, tiers, pinned))
 }
 
+/// Reassess the original task without forwarding any partial output or tool arguments.
+pub async fn reassess_after_limit(
+    api_key: &str,
+    latest: &str,
+    previous: Option<&str>,
+    failed: &str,
+) -> Result<Judgment> {
+    judge(api_key, &limit_state(latest, previous, failed)).await
+}
+
+fn limit_state(latest: &str, previous: Option<&str>, failed: &str) -> Value {
+    let mut state = task_state(latest, previous);
+    state["completion_limit"] = json!({"model": failed, "finish_reason": "length"});
+    state
+}
+
+/// A repeated classification must not send the request back to the exhausted model.
+pub fn replacement(
+    judgment: &Judgment,
+    tiers: &TierModels,
+    pinned: &str,
+    failed: &str,
+    usable: impl Fn(&str) -> bool,
+) -> Option<RouteChoice> {
+    let selected = select_tier(judgment, tiers, pinned);
+    let alternate = match selected.label {
+        "code" => choice("code-hard", &tiers.code_hard),
+        "code-hard" => choice("code", &tiers.code),
+        "quick" => choice("prep", &tiers.prep),
+        "prep" => choice("code-hard", &tiers.code_hard),
+        _ => fallback_choice(pinned, None),
+    };
+    [selected, alternate, fallback_choice(pinned, None)]
+        .into_iter()
+        .find(|route| {
+            !route.model.trim().is_empty() && route.model != failed && usable(&route.model)
+        })
+}
+
 async fn judge(api_key: &str, state: &Value) -> Result<Judgment> {
+    let api_key = api_key.trim();
+    anyhow::ensure!(!api_key.is_empty(), "OpenRouter API key is missing");
     judge_at(api_key, state, DECISIONS_URL).await
 }
 
@@ -268,10 +305,16 @@ async fn judge_at(api_key: &str, state: &Value, endpoint: &str) -> Result<Judgme
         .timeout(DECISION_TIMEOUT)
         .build()
         .context("Failed to create Jev HTTP client")?;
+    let mut questions = questions();
+    if state.get("completion_limit").is_some() {
+        questions["complexity"]["instructions"] = json!(
+            "Reassess the difficulty of state.task. The previous model exhausted its output budget before finishing. Consider the work needed to finish in small steps."
+        );
+    }
     let body = json!({
         "model": JEV_MODEL,
         "state": state,
-        "questions": questions(),
+        "questions": questions,
     });
     let response = client
         .post(endpoint)
@@ -485,6 +528,26 @@ mod tests {
     }
 
     #[test]
+    fn completion_limit_uses_a_distinct_available_tier_or_stops() {
+        let mut tiers = tiers();
+        let routine = judgment("implement", 0.9, 1.0, 0.1, 0.1);
+        let hard = judgment("debug", 0.9, 2.5, 0.1, 0.1);
+        for decision in [&routine, &hard] {
+            let next = replacement(decision, &tiers, "pinned", "code-model", |_| true).unwrap();
+            assert_eq!(next, choice("code-hard", "code-hard-model"));
+        }
+        let pinned = replacement(&routine, &tiers, "pinned", "code-model", |id| {
+            id == "pinned"
+        });
+        assert!(pinned.unwrap().is_fallback());
+        assert!(replacement(&routine, &tiers, "pinned", "code-model", |_| false).is_none());
+        tiers.code_hard = tiers.code.clone();
+        assert!(replacement(&routine, &tiers, "code-model", "code-model", |_| true).is_none());
+        let unsure = judgment("review", 0.1, 2.0, 0.1, 0.1);
+        assert!(replacement(&unsure, &tiers, "pinned", "pinned", |_| true).is_none());
+    }
+
+    #[test]
     fn routes_chat_and_falls_back_when_unsure() {
         let tiers = tiers();
         let pinned = "pinned-model";
@@ -677,7 +740,7 @@ mod tests {
         });
         let decision = judge_at(
             "openrouter-test-key",
-            &task_state("do it", Some("add a parser")),
+            &limit_state("do it", Some("add a parser"), "code-model"),
             &endpoint,
         )
         .await
@@ -689,7 +752,16 @@ mod tests {
             .contains("authorization: bearer openrouter-test-key"));
         assert!(!headers.contains("groq-test-key"));
         assert_eq!(payload["model"], JEV_MODEL);
+        assert_eq!(payload["state"]["task"], "do it");
         assert_eq!(payload["state"]["prior_task"], "add a parser");
+        assert_eq!(
+            payload["state"]["completion_limit"],
+            json!({"model":"code-model","finish_reason":"length"})
+        );
+        assert!(payload["questions"]["complexity"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("output budget"));
         assert!(payload.get("messages").is_none());
     }
 }

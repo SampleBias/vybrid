@@ -19,6 +19,7 @@ mod process_tree;
 mod project_context;
 mod project_docs;
 mod project_index;
+mod recovery;
 mod role;
 mod rust_agent_reference;
 mod shell;
@@ -524,7 +525,7 @@ struct TurnContext<'a> {
 
 #[derive(Clone, Copy)]
 struct TurnOptions {
-    /// Whether the turn may ask the user to extend the tool-round limit.
+    /// Whether the turn may ask the user to extend rounds or switch models.
     interactive: bool,
     /// Overrides `VYBRID_MAX_TOOL_ROUNDS` when set.
     max_rounds: Option<u32>,
@@ -565,7 +566,6 @@ async fn run_turn(
     }
 
     // Process with AI
-    let spinner_label = llm_spinner_label(config.llm_provider);
     let mut turn_state = TurnState::new(config);
     turn_state.interactive = options.interactive;
     if let Some(max_rounds) = options.max_rounds {
@@ -624,12 +624,13 @@ async fn run_turn(
             }),
     )
     .with_tools(turn_tools(ctx.tool_runtime));
+    let initial_model = task_client.model().to_owned();
     let response = process_ai_response(
-        &task_client,
+        &mut task_client,
         ctx.conversation,
         ctx.tool_runtime,
         0,
-        spinner_label,
+        config,
         &mut route_state,
         &mut turn_state,
     );
@@ -639,7 +640,7 @@ async fn run_turn(
     let result = response.await;
     TurnReport {
         ledger: task_metrics.finish(result.is_ok()),
-        model: task_client.model().to_owned(),
+        model: initial_model,
         edited: turn_state.edited,
         result,
     }
@@ -660,7 +661,7 @@ fn turn_tools(runtime: &ToolRuntime) -> &'static [Tool] {
     tools
 }
 
-/// One Jev decision for this user turn. The returned client is used for the whole tool loop.
+/// Initial Jev decision. A completion limit can trigger one reassessment.
 async fn route_cloud_turn(
     config: &Config,
     conversation: &Conversation,
@@ -717,14 +718,6 @@ async fn route_cloud_turn(
     }
 }
 
-fn llm_spinner_label(provider: LlmProvider) -> &'static str {
-    match provider {
-        LlmProvider::Groq => "groq",
-        LlmProvider::LmStudio => "local",
-        LlmProvider::OpenRouter => "openrouter",
-    }
-}
-
 /// After `!` shell mode or `!cd`, rebind memory to the new project and drop stale file cache.
 fn sync_session_after_directory_change(
     memory_store: &mut MemoryStore,
@@ -773,8 +766,7 @@ fn run_autodream_idle_consolidation(memory_store: &MemoryStore) {
 struct TurnState {
     /// Tool rounds allowed before asking the user whether to continue.
     max_rounds: u32,
-    context_token_budget: u32,
-    retry_context_token_budget: u32,
+    recovery: recovery::Recovery,
     compactor: Compactor,
     /// Counts of identical read-only tool calls since the last mutating tool ran.
     repeated_tool_calls: std::collections::HashMap<String, u32>,
@@ -788,8 +780,7 @@ impl TurnState {
     fn new(config: &Config) -> Self {
         Self {
             max_rounds: config.max_tool_rounds,
-            context_token_budget: config.context_token_budget,
-            retry_context_token_budget: config.retry_context_token_budget,
+            recovery: recovery::Recovery::default(),
             compactor: Compactor::new(config.progress_dir.clone()),
             repeated_tool_calls: std::collections::HashMap::new(),
             interactive: true,
@@ -1142,11 +1133,11 @@ fn retain_mesh_draft(
 
 /// Process AI response with streaming and tool calls
 async fn process_ai_response(
-    client: &GroqClient,
+    client: &mut GroqClient,
     conversation: &mut Conversation,
     tool_runtime: &ToolRuntime,
     depth: u32,
-    spinner_label: &'static str,
+    config: &Config,
     route_state: &mut RouteState,
     turn: &mut TurnState,
 ) -> Result<()> {
@@ -1222,9 +1213,9 @@ async fn process_ai_response(
         finish_reason = None;
 
         let route_budget = if route_state.mode == RouteMode::Primary {
-            turn.context_token_budget
+            config.context_token_budget
         } else {
-            turn.retry_context_token_budget
+            config.retry_context_token_budget
         };
         let request_budget = context_retry
             .budget
@@ -1366,7 +1357,7 @@ async fn process_ai_response(
                     context_retry.reduce(
                         request_bytes,
                         tokens.min(request_budget),
-                        turn.retry_context_token_budget,
+                        config.retry_context_token_budget,
                         e,
                     );
                     continue 'stream;
@@ -1463,7 +1454,7 @@ async fn process_ai_response(
                         context_retry.reduce(
                             request_bytes,
                             tokens.min(request_budget),
-                            turn.retry_context_token_budget,
+                            config.retry_context_token_budget,
                             e,
                         );
                         continue 'stream;
@@ -1550,24 +1541,46 @@ async fn process_ai_response(
                 .iter()
                 .any(|tc| !tc.function.name.trim().is_empty()),
         ) {
-            #[cfg(unix)]
             if finish_reason.as_deref() == Some("length") {
+                #[cfg(unix)]
                 if let Some(count) = mesh::record_truncation() {
                     retain_mesh_draft(conversation, &final_content, &tool_calls, count)?;
+                    anyhow::ensure!(attempt < MAX_STREAM_ATTEMPTS, "{problem}");
                     conversation.add_user_message("[Vybrid] No tools ran. Continue from the last successful step. Send one complete small tool call (under 40 lines) or a concise handoff.");
-                    if attempt < MAX_STREAM_ATTEMPTS {
-                        continue 'stream;
-                    }
+                    continue 'stream;
                 }
+                anyhow::ensure!(
+                    attempt < MAX_STREAM_ATTEMPTS,
+                    "{problem}. Try a different model or increase VYBRID_MAX_COMPLETION_TOKENS."
+                );
+                if let Some(model) = turn
+                    .recovery
+                    .after_limit(
+                        config,
+                        conversation,
+                        request_client.model(),
+                        turn.interactive,
+                        pinned_turn(tool_runtime),
+                    )
+                    .await?
+                {
+                    // Stay on the replacement through follow-up tools. The previous
+                    // Groq fallback could point right back at the exhausted model.
+                    *client = client.with_model(model).with_rate_limit_wait();
+                    route_state.mode = RouteMode::Primary;
+                    route_state.enabled = false;
+                }
+                let note = if final_answer_only {
+                    "[Vybrid] Output limit reached. Give a brief final summary of progress and what remains. No tools."
+                } else {
+                    "[Vybrid] Output limit reached. No tools ran from that response. Continue from the last successful step. Send one small complete tool call, splitting large edits, or give a concise final answer."
+                };
+                conversation.add_user_message(note);
+                continue 'stream;
             }
             if attempt < MAX_STREAM_ATTEMPTS {
-                let incremental = if finish_reason.as_deref() == Some("length") {
-                    " If a large code or tool payload was cut off, split it into small complete edits. For a new large file, create a small scaffold first, then read and extend it with incremental edits."
-                } else {
-                    ""
-                };
                 conversation.add_user_message(&format!(
-                    "[Vybrid] The prior generation was incomplete because {problem}. Continue the original task now. Do not repeat earlier analysis: make the next necessary tool call immediately, or give a concise final answer if the task is actually complete.{incremental}"
+                    "[Vybrid] The prior generation was incomplete because {problem}. Continue the original task now. Do not repeat earlier analysis: make the next necessary tool call immediately, or give a concise final answer if the task is actually complete."
                 ));
                 println!(
                     "{}",
@@ -1623,7 +1636,7 @@ async fn process_ai_response(
                 conversation,
                 tool_runtime,
                 depth + 1,
-                spinner_label,
+                config,
                 route_state,
                 turn,
             ))
@@ -1736,7 +1749,7 @@ async fn process_ai_response(
             conversation,
             tool_runtime,
             depth + 1,
-            spinner_label,
+            config,
             route_state,
             turn,
         ))
@@ -2568,15 +2581,11 @@ mod retry_tests {
             output_store: tools::output::ToolOutputStore::new(&root),
             ..Default::default()
         };
-        let mut turn = TurnState {
-            max_rounds: 4,
-            context_token_budget: 36_000,
-            retry_context_token_budget: 18_000,
-            compactor: Compactor::new(root.clone()),
-            repeated_tool_calls: Default::default(),
-            interactive: true,
-            edited: false,
-        };
+        let mut config = Config::load_in(root.clone(), false).unwrap();
+        config.max_tool_rounds = 4;
+        config.context_token_budget = 36_000;
+        config.retry_context_token_budget = 18_000;
+        let mut turn = TurnState::new(&config);
         let mut route = RouteState::new(false, String::new(), String::new(), String::new(), false);
         let mut c = Conversation::new("system");
         c.add_task_message("Read the file.");
@@ -2594,7 +2603,7 @@ mod retry_tests {
             tool_call_id: None,
         });
         c.add_tool_result("call_1", &"evidence ".repeat(30_000));
-        let client = GroqClient::new(
+        let mut client = GroqClient::new(
             "test".into(),
             format!("http://{addr}/v1"),
             "test".into(),
@@ -2602,7 +2611,7 @@ mod retry_tests {
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            process_ai_response(&client, &mut c, &rt, 0, "local", &mut route, &mut turn),
+            process_ai_response(&mut client, &mut c, &rt, 0, &config, &mut route, &mut turn),
         )
         .await
         .unwrap()
