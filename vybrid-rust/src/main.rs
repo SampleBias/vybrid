@@ -2030,6 +2030,7 @@ fn show_help() {
     println!();
     println!("{}", style("Vybrid Commands:").cyan().bold());
     println!("{}", style("─".repeat(40)).dim());
+    println!("  Enter sends. Shift+Enter, Alt+Enter or Ctrl+J adds a line in chat.");
     println!("  {}  - Exit Vybrid", style("exit, quit").yellow());
     println!(
         "  {} - Initialize a Git repository in the current directory",

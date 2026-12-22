@@ -1236,6 +1236,47 @@ fn interactive_pty<'a>(
 }
 
 #[test]
+fn chat_enter_submits_one_multiline_draft_and_markdown_is_display_only() {
+    let sandbox = Sandbox::with_crate(true);
+    let reply = "## Results\n**Ready** to run `cargo test`.\n```sh\n## literal\n```";
+    let provider = Provider::start(vec![Reply::Text(reply), Reply::Text("Received.")], vec![]);
+    let (_session, mut master, mut expect) = interactive_pty(&sandbox, &provider);
+    expect(b"You>");
+    master
+        .write_all(b"First line\x1b[13;2uSecond line")
+        .unwrap();
+    let drawing = expect(b"Second line");
+    assert!(drawing.contains('│'));
+    assert!(provider.requests(Agent::Implementer).is_empty());
+    master.write_all(b"\r").unwrap();
+    let output = expect(b"## literal");
+    let output = console::strip_ansi_codes(&output);
+    assert!(output.contains("Results"));
+    assert!(output.contains("Ready to run cargo test."));
+    assert!(!output.contains("## Results") && !output.contains("**") && !output.contains('`'));
+    expect(b"You>");
+    master
+        .write_all(b"Another\nline\x1b[200~\r\npasted\x1b[201~\r")
+        .unwrap();
+    expect(b"Received.");
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        last_message(&requests[0])["content"],
+        "First line\nSecond line"
+    );
+    assert_eq!(
+        last_message(&requests[1])["content"],
+        "Another\nline\npasted"
+    );
+    assert!(requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["role"] == "assistant" && m["content"] == reply));
+}
+
+#[test]
 fn primary_reasoning_panel_preserves_drafts_and_never_sends_display_text() {
     let sandbox = Sandbox::with_crate(true);
     let provider = Provider::start(

@@ -41,6 +41,10 @@ cd /path/to/your/project
 vybrid
 ```
 
+Press **Enter** to send. **Shift+Enter** adds a line and expands the prompt as you type. If your terminal sends both keys identically, use **Ctrl+J** in regular chat or **Alt+Enter** in either chat. Multiline pastes stay together as one editable message.
+
+Vybrid formats headings, bold text, lists, and inline code in the terminal. Fenced code blocks keep their original contents.
+
 | Command | Action |
 | --- | --- |
 | `/gitinit` | Initialize Git in the current directory |

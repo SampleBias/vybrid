@@ -1,185 +1,42 @@
+use super::draft::Draft;
 use super::reasoning::{Panel, Reasoning};
-use console::{style, Term};
-use rustyline::completion::Completer;
-use rustyline::error::ReadlineError;
-use rustyline::highlight::Highlighter;
-use rustyline::hint::{Hint, Hinter};
-use rustyline::history::MemHistory;
-use rustyline::validate::{ValidationContext, ValidationResult, Validator};
-use rustyline::{Context, Editor, EventHandler, Helper, KeyCode, KeyEvent, Modifiers};
-use std::borrow::Cow;
-use std::cell::Cell;
+use console::style;
+#[cfg(unix)]
+use crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use crossterm::{
+    cursor::{MoveTo, MoveToColumn, MoveUp},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
+    execute, queue,
+    style::{Print, ResetColor},
+    terminal::{self, Clear, ClearType},
+};
 use std::future::Future;
-use std::io;
-use unicode_segmentation::UnicodeSegmentation;
+use std::io::{self, Write};
+use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
-const LABEL: &str = "You>";
-
-fn rule() -> String {
-    let columns = Term::stdout().size().1;
-    "─".repeat(usize::from(columns.saturating_sub(1)))
-}
-
-#[derive(Default)]
-struct Frame {
-    columns: Cell<Option<u16>>,
-    resized: Cell<bool>,
+pub struct ChatPrompt {
     panel: Option<Panel>,
 }
 
-// Position in the draft, including the "You> " prefix. A column equal to
-// the terminal width means the last glyph is sitting on the right margin.
-fn input_position(text: &str, columns: usize) -> (usize, usize) {
-    let mut row = LABEL.len() / columns;
-    let mut column = LABEL.len() % columns + 1;
-    for glyph in text.graphemes(true) {
-        if glyph == "\n" {
-            row += 1;
-            column = 0;
-        } else {
-            let cells = if glyph == "\t" {
-                8 - column % 8
-            } else {
-                glyph.width()
-            };
-            if column + cells > columns {
-                row += 1;
-                column = 0;
-            }
-            column += cells;
-        }
-    }
-    (row, column)
-}
-
-impl Helper for Frame {}
-impl Validator for Frame {
-    fn validate(&self, _: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
-        // Remove the transient panel when the editor commits the input to scrollback.
-        if let Some(panel) = &self.panel {
-            panel.submit(true);
-        }
-        Ok(ValidationResult::Valid(None))
-    }
-}
-impl Completer for Frame {
-    type Candidate = String;
-}
-
-// The editor lays out the footer with the input, including when a paste wraps.
-// It is display-only, so accepting a hint can never insert the rule into a task.
-struct Footer(String);
-
-impl Hint for Footer {
-    fn display(&self) -> &str {
-        &self.0
-    }
-
-    fn completion(&self) -> Option<&str> {
-        None
-    }
-}
-
-impl Hinter for Frame {
-    type Hint = Footer;
-
-    fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<Footer> {
-        let columns = Term::stdout().size().1.max(1);
-        if let Some(old) = self
-            .columns
-            .replace(Some(columns))
-            .filter(|old| *old != columns)
-        {
-            let new_width = usize::from(columns);
-            let old_width = usize::from(old);
-            // The terminal has reflowed the old rule and draft. Rustyline will
-            // clear relative to its pre-resize cursor row on this same refresh.
-            let draft = &line[..pos];
-            let cursor_row = |width| {
-                let (row, column) = input_position(draft, width);
-                row + usize::from(column == width)
-            };
-            let reflowed = old_width.saturating_sub(2) / new_width + cursor_row(new_width);
-            let previous = cursor_row(old_width);
-            let term = Term::stdout();
-            if reflowed > previous {
-                let _ = term.move_cursor_up(reflowed - previous);
-            } else if previous > reflowed {
-                let _ = term.move_cursor_down(previous - reflowed);
-            }
-            self.resized.set(true);
-        }
-        // Materialize a pending soft wrap only at the right margin.
-        let width = usize::from(columns);
-        let padding = if input_position(line, width).1 == width {
-            " "
-        } else {
-            ""
-        };
-        Some(Footer(format!("{padding}\n{}", rule())))
-    }
-}
-
-impl Highlighter for Frame {
-    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
-        &'s self,
-        prompt: &'p str,
-        default: bool,
-    ) -> Cow<'b, str> {
-        if default {
-            // The raw prompt reserves one whole row for the width-dependent rule.
-            let clear_below = if self.resized.replace(false) {
-                "\x1b[J"
-            } else {
-                ""
-            };
-            let panel = self.panel.as_ref().map(Panel::draw).unwrap_or_default();
-            format!(
-                "{clear_below}{panel}{}\n{} ",
-                style(rule()).dim(),
-                style(LABEL).magenta().bold()
-            )
-            .into()
-        } else {
-            prompt.into()
-        }
-    }
-
-    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
-        style(hint).dim().to_string().into()
-    }
-}
-
-pub struct ChatPrompt {
-    editor: Option<Editor<Frame, MemHistory>>,
-}
-
 impl ChatPrompt {
-    /// Only ordinary interactive chat owns a reasoning panel and its key bindings.
     pub fn primary() -> io::Result<Self> {
-        let mut prompt = Self::new()?;
-        if let Some(editor) = &mut prompt.editor {
-            let panel = Panel::default();
-            for key in [
-                KeyEvent::ctrl('O'),
-                KeyEvent::ctrl('L'),
-                KeyEvent(KeyCode::PageUp, Modifiers::NONE),
-                KeyEvent(KeyCode::PageDown, Modifiers::NONE),
-            ] {
-                editor.bind_sequence(key, EventHandler::Conditional(Box::new(panel.clone())));
-            }
-            editor.helper_mut().unwrap().panel = Some(panel);
-        }
-        Ok(prompt)
+        Ok(Self {
+            panel: super::interactive_terminal().then(Panel::default),
+        })
     }
 
-    fn panel(&self) -> Option<&Panel> {
-        self.editor.as_ref()?.helper()?.panel.as_ref()
+    pub fn new() -> io::Result<Self> {
+        Ok(Self { panel: None })
     }
 
     pub async fn capture<T>(&self, reply: impl Future<Output = T>) -> T {
-        let Some(panel) = self.panel() else {
+        let Some(panel) = &self.panel else {
             return reply.await;
         };
         let (result, reasoning) = Reasoning::capture(reply).await;
@@ -188,54 +45,229 @@ impl ChatPrompt {
     }
 
     pub fn clear_reasoning(&self) {
-        if let Some(panel) = self.panel() {
+        if let Some(panel) = &self.panel {
             panel.set(Reasoning::default());
         }
     }
 
     pub fn toggle_reasoning(&self) -> bool {
-        self.panel().is_some_and(Panel::toggle)
-    }
-
-    pub fn new() -> io::Result<Self> {
-        let editor = if super::interactive_terminal() {
-            // Always draw the frame. console::style handles color preferences separately.
-            let config = rustyline::Config::builder()
-                .color_mode(rustyline::ColorMode::Forced)
-                .build();
-            let mut editor =
-                Editor::with_history(config, MemHistory::new()).map_err(io::Error::other)?;
-            editor.set_helper(Some(Frame::default()));
-            Some(editor)
-        } else {
-            None
-        };
-        Ok(Self { editor })
+        self.panel.as_ref().is_some_and(Panel::toggle)
     }
 
     pub fn read_line(&mut self) -> io::Result<Option<String>> {
-        if let Some(editor) = &mut self.editor {
-            if let Some(frame) = editor.helper() {
-                frame.columns.set(None);
-                if let Some(panel) = &frame.panel {
-                    panel.submit(false);
-                }
-            }
-            match editor.readline("\nYou> ") {
-                Ok(line) => {
-                    // Rustyline removes hints on submit. Commit the lower rule to scrollback.
-                    println!("{}", style(rule()).dim());
-                    Ok(Some(line))
-                }
-                Err(ReadlineError::Eof | ReadlineError::Interrupted) => Ok(None),
-                Err(error) => Err(io::Error::other(error)),
-            }
-        } else {
-            print!("{} ", style(LABEL).magenta().bold());
-            crate::stdio::flush_stdout();
-            let mut line = String::new();
-            let bytes = io::stdin().read_line(&mut line)?;
-            Ok((bytes > 0).then_some(line))
+        if super::interactive_terminal() {
+            return read_input(self.panel.as_ref(), None);
         }
+        print!("{} ", style("You>").magenta().bold());
+        crate::stdio::flush_stdout();
+        let mut line = String::new();
+        let bytes = io::stdin().read_line(&mut line)?;
+        Ok((bytes > 0).then_some(line))
+    }
+}
+
+pub fn read_with_notices(
+    mut notices: impl FnMut() -> Option<String>,
+) -> io::Result<Option<String>> {
+    read_input(None, Some(&mut notices))
+}
+
+struct RawPrompt;
+
+impl RawPrompt {
+    fn open() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let guard = Self;
+        execute!(io::stdout(), EnableBracketedPaste)?;
+        // Ask compatible terminals to report Shift+Enter separately from Enter.
+        #[cfg(unix)]
+        execute!(
+            io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        Ok(guard)
+    }
+}
+
+impl Drop for RawPrompt {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = execute!(io::stdout(), PopKeyboardEnhancementFlags);
+        let _ = execute!(
+            io::stdout(),
+            ResetColor,
+            DisableBracketedPaste,
+            Print("\r\n")
+        );
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+// Widths of the previous input rows up to the cursor. If the terminal
+// narrows, each of those rows can reflow before the resize event arrives.
+#[derive(Default)]
+struct Frame {
+    above: Vec<usize>,
+    column: usize,
+}
+
+impl Frame {
+    fn draw(
+        &mut self,
+        draft: &Draft,
+        panel: Option<&Panel>,
+        notice: Option<&str>,
+        submit: bool,
+    ) -> io::Result<usize> {
+        let (cols, height) = terminal::size()?;
+        let cols = usize::from(cols).max(1);
+        let label = if cols >= 8 { "You> " } else { "" };
+        let width = cols.saturating_sub(label.len() + 1).max(1);
+        let framed = panel.is_some() && height >= 4;
+        let (rows, row, col) = if !framed && !draft.text.contains('\n') {
+            let (line, col) = draft.visible(width);
+            (vec![(0, line)], 0, col)
+        } else {
+            draft.rows(width)
+        };
+        let limit = usize::from(height)
+            .saturating_sub(if framed { 2 } else { 0 })
+            .max(1);
+        let start = (row + 1).saturating_sub(limit);
+        let rows = &rows[start..rows.len().min(start + limit)];
+        let row = row - start;
+        let mut buf = Vec::new();
+        let up = self
+            .above
+            .drain(..)
+            .map(|n| n.div_ceil(cols).max(1))
+            .sum::<usize>()
+            + self.column / cols;
+        queue!(buf, MoveToColumn(0))?;
+        if up > 0 {
+            queue!(buf, MoveUp(up.min(usize::from(height)) as u16))?;
+        }
+        queue!(buf, Clear(ClearType::FromCursorDown))?;
+        if let Some(message) = notice {
+            for line in message.lines() {
+                queue!(buf, Print(line), Print("\r\n"))?;
+            }
+        }
+        if let Some(panel) = panel {
+            if submit {
+                panel.submit(true);
+            }
+            let space = height.saturating_sub((rows.len() - 1) as u16);
+            queue!(buf, Print(panel.draw((space, cols as u16))))?;
+        }
+        let rule = if framed {
+            "─".repeat(cols - 1)
+        } else {
+            String::new()
+        };
+        if framed {
+            self.above.push(cols - 1);
+            queue!(buf, Print(style(&rule).dim()), Print("\r\n"))?;
+        }
+        for (i, (_, text)) in rows.iter().enumerate() {
+            let text = text.replace('\t', " ");
+            if i == 0 {
+                queue!(buf, Print(style(label).magenta().bold()))?;
+            } else {
+                queue!(buf, Print("\r\n"))?;
+                if !label.is_empty() {
+                    queue!(buf, Print(style("  │  ").dim()))?;
+                }
+            }
+            if i < row {
+                self.above.push(label.len() + text.width());
+            }
+            queue!(buf, Print(text))?;
+        }
+        if framed {
+            queue!(buf, Print("\r\n"), Print(style(rule).dim()))?;
+        }
+        if !submit {
+            let back = rows.len() - 1 - row + usize::from(framed);
+            if back > 0 {
+                queue!(buf, MoveUp(back as u16))?;
+            }
+            self.column = (label.len() + col).min(cols - 1);
+            queue!(buf, MoveToColumn(self.column as u16))?;
+        }
+        let mut out = io::stdout().lock();
+        out.write_all(&buf)?;
+        out.flush()?;
+        Ok(width)
+    }
+}
+
+fn read_input(
+    panel: Option<&Panel>,
+    mut notices: Option<&mut dyn FnMut() -> Option<String>>,
+) -> io::Result<Option<String>> {
+    let _restore = RawPrompt::open()?;
+    let mut draft = Draft::default();
+    let mut frame = Frame::default();
+    if let Some(panel) = panel {
+        panel.submit(false);
+    }
+    let mut redraw = true;
+    let mut width = 1;
+    loop {
+        let message = notices.as_mut().and_then(|next| next());
+        if redraw || message.is_some() {
+            width = frame.draw(&draft, panel, message.as_deref(), false)?;
+            redraw = false;
+        }
+        if notices.is_some() && !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        match event::read()? {
+            Event::Resize(_, _) => {}
+            Event::Paste(text) => draft.paste(&text),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                match (key.code, ctrl) {
+                    (KeyCode::Enter, _)
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+                    {
+                        draft.insert("\n")
+                    }
+                    (KeyCode::Char('j'), true) if notices.is_none() => draft.insert("\n"),
+                    // Between mesh screens, canonical mode may turn a queued Enter into LF.
+                    (KeyCode::Enter, _) | (KeyCode::Char('j'), true) => {
+                        if panel.is_some() || draft.text.contains('\n') {
+                            frame.draw(&draft, panel, None, true)?;
+                        }
+                        return Ok(Some(draft.text));
+                    }
+                    (KeyCode::Char('d'), true) if draft.text.is_empty() => return Ok(None),
+                    (KeyCode::Char('c'), true) if notices.is_none() => return Ok(None),
+                    (KeyCode::Char('o'), true) => {
+                        if let Some(panel) = panel {
+                            panel.toggle();
+                        }
+                    }
+                    (KeyCode::PageUp | KeyCode::PageDown, _) => {
+                        if let Some(panel) = panel {
+                            panel.page(key.code == KeyCode::PageDown);
+                        }
+                    }
+                    (KeyCode::Char('l'), true) => {
+                        execute!(io::stdout(), Clear(ClearType::All), MoveTo(0, 0))?;
+                        frame = Frame::default();
+                        if let Some(panel) = panel {
+                            panel.clear_screen();
+                        }
+                    }
+                    (code, _) => draft.key(code, key.modifiers, width),
+                }
+            }
+            _ => continue,
+        }
+        redraw = true;
     }
 }

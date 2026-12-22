@@ -1,12 +1,8 @@
 //! Display-only state for the latest interactive turn. No summaries enter the chat history.
 use crate::client::groq::Delta;
-use console::{style, Term};
-use rustyline::{
-    Cmd, ConditionalEventHandler, Event, EventContext, KeyCode, KeyEvent, RepeatCount,
-};
+use console::style;
 use std::cell::RefCell;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -81,8 +77,8 @@ impl Reasoning {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Panel(Arc<Mutex<View>>);
+#[derive(Default)]
+pub(super) struct Panel(RefCell<View>);
 
 #[derive(Default)]
 struct View {
@@ -90,8 +86,7 @@ struct View {
     expanded: bool,
     page: usize,
     pages: usize,
-    // The strip above Rustyline's first rule is ours. Only repaint it on
-    // changes, leaving the editor responsible for the draft and cursor.
+    // Repaint the strip above the input only when its contents or size change.
     painted: Vec<usize>,
     size: Option<(u16, u16)>,
     submitted: bool,
@@ -105,14 +100,14 @@ impl Panel {
             .collect::<String>()
             .trim()
             .to_owned();
-        *self.0.lock().unwrap() = View {
+        *self.0.borrow_mut() = View {
             reasoning,
             ..View::default()
         };
     }
 
     pub fn toggle(&self) -> bool {
-        let mut view = self.0.lock().unwrap();
+        let mut view = self.0.borrow_mut();
         if view.reasoning.text.is_empty() {
             return false;
         }
@@ -122,17 +117,16 @@ impl Panel {
     }
 
     pub fn submit(&self, submitted: bool) {
-        let mut view = self.0.lock().unwrap();
+        let mut view = self.0.borrow_mut();
         view.submitted = submitted;
         view.size = None;
     }
 
-    pub fn draw(&self) -> String {
-        let mut view = self.0.lock().unwrap();
+    pub fn draw(&self, size: (u16, u16)) -> String {
+        let mut view = self.0.borrow_mut();
         if view.reasoning.text.is_empty() {
             return String::new();
         }
-        let size = Term::stdout().size();
         if view.size == Some(size) {
             return String::new();
         }
@@ -151,43 +145,28 @@ impl Panel {
             for line in view.lines(width - 1, height.saturating_sub(5)) {
                 view.painted.push(console::measure_text_width(&line));
                 out.push_str(&line);
-                out.push('\n');
+                out.push_str("\r\n");
             }
         }
         out
     }
-}
 
-impl ConditionalEventHandler for Panel {
-    fn handle(&self, event: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
-        let Event::KeySeq(keys) = event else {
-            return None;
-        };
-        let key = *keys.first()?;
-        if key == KeyEvent::ctrl('L') {
-            let mut view = self.0.lock().unwrap();
-            view.painted.clear();
+    pub fn clear_screen(&self) {
+        let mut view = self.0.borrow_mut();
+        view.painted.clear();
+        view.size = None;
+    }
+
+    pub fn page(&self, down: bool) {
+        let mut view = self.0.borrow_mut();
+        if view.expanded && view.pages > 1 {
+            view.page = if down {
+                (view.page + 1).min(view.pages - 1)
+            } else {
+                view.page.saturating_sub(1)
+            };
             view.size = None;
-            return Some(Cmd::ClearScreen);
         }
-        match key.0 {
-            KeyCode::PageDown | KeyCode::PageUp => {
-                let mut view = self.0.lock().unwrap();
-                if !view.expanded || view.pages < 2 {
-                    return None;
-                }
-                view.page = if key.0 == KeyCode::PageDown {
-                    (view.page + 1).min(view.pages - 1)
-                } else {
-                    view.page.saturating_sub(1)
-                };
-                view.size = None;
-            }
-            _ => {
-                self.toggle();
-            }
-        }
-        Some(Cmd::Repaint)
     }
 }
 
@@ -332,7 +311,7 @@ mod tests {
         assert!(text.truncated && text.text.len() <= 32 * 1024);
         panel.set(text);
         {
-            let mut view = panel.0.lock().unwrap();
+            let mut view = panel.0.borrow_mut();
             assert!(view.reasoning.text.starts_with("One\nTwo界"));
             let folded = view.lines(60, 10);
             assert_eq!(folded.len(), 1);
@@ -342,7 +321,7 @@ mod tests {
         assert!(panel.toggle());
         panel.set(Reasoning::default());
         assert!(!panel.toggle());
-        assert!(panel.draw().is_empty());
+        assert!(panel.draw((24, 80)).is_empty());
     }
 
     #[test]

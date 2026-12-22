@@ -7,10 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::lsp::{RustLspState, RustLspStatus};
 
+mod draft;
+mod markdown;
 mod prompt;
 mod reasoning;
 mod response;
-pub use prompt::ChatPrompt;
+pub use markdown::render as render_markdown;
+pub use prompt::{read_with_notices, ChatPrompt};
 pub use reasoning::Reasoning;
 pub use response::ResponseDisplay;
 

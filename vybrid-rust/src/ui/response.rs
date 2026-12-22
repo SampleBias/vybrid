@@ -1,4 +1,4 @@
-use super::TerminalWriter;
+use super::{markdown::Markdown, TerminalWriter};
 use console::{style, Term};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -11,7 +11,7 @@ pub struct ResponseDisplay {
 
 enum Section {
     Idle,
-    Answer(TerminalWriter),
+    Answer(Markdown),
     PlainThinking(TerminalWriter),
     BoxedThinking(ThinkingLines),
 }
@@ -61,7 +61,7 @@ impl ResponseDisplay {
         if !matches!(self.section, Section::Answer(_)) {
             out.push_str(&self.finish());
             out.push_str(&format!("{} ", style("Assistant>").cyan().bold()));
-            self.section = Section::Answer(TerminalWriter::new());
+            self.section = Section::Answer(Markdown::default());
         }
         if let Section::Answer(lines) = &mut self.section {
             out.push_str(&lines.push(text));
@@ -73,7 +73,8 @@ impl ResponseDisplay {
     pub fn finish(&mut self) -> String {
         match std::mem::replace(&mut self.section, Section::Idle) {
             Section::Idle => String::new(),
-            Section::Answer(mut lines) | Section::PlainThinking(mut lines) => {
+            Section::Answer(mut lines) => format!("{}\r\n", lines.finish()),
+            Section::PlainThinking(mut lines) => {
                 format!("{}\r\n", lines.finish())
             }
             Section::BoxedThinking(mut lines) => {

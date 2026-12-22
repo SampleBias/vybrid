@@ -28,6 +28,8 @@ dotenvy = "0.15"
 dialoguer = "0.11"
 console = "0.15"
 rustyline = "18.0.0"
+# Share one keyboard decoder between primary chat and mesh prompts.
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "use-dev-tty", "windows"] }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
@@ -61,8 +63,6 @@ tempfile = "3"
 ctrlc = "3.4"
 
 [target.'cfg(unix)'.dependencies]
-# Use level-triggered polling so a simultaneous resize cannot strand a keystroke.
-crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "use-dev-tty"] }
 rustix = { version = "1", features = ["fs"] }
 tokio-util = { version = "0.7", features = ["rt", "codec"] }
 

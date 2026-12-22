@@ -206,6 +206,7 @@ impl Chat {
                 .map(|line| clean(line, 8192))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let response = crate::ui::render_markdown(&response);
             notices.push(format!(
                 "Primary> {response}\n[Chat tokens: {}]",
                 turn.ledger.total_tokens
