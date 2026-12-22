@@ -196,7 +196,7 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
     let mut memory_store = MemoryStore::new(config.messages_dir.clone());
     let mut skill_registry = SkillRegistry::discover();
     let mut conversation = Conversation::new(&build_system_prompt(&skill_registry));
-    let mut prompt = ui::ChatPrompt::new()?;
+    let mut prompt = ui::ChatPrompt::primary()?;
     let mut tool_runtime = ToolRuntime {
         rust_lsp: Some(rust_lsp.clone()),
         memory: Some(memory_store.clone()),
@@ -331,7 +331,14 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             }
             "/new" => {
                 conversation.clear_keeping_system();
+                prompt.clear_reasoning();
                 println!("{}", style("Started new conversation").green());
+                continue;
+            }
+            "/reasoning" => {
+                if !prompt.toggle_reasoning() {
+                    ui::print_info("No reasoning summary is available for the last turn.");
+                }
                 continue;
             }
             "!" => {
@@ -476,20 +483,23 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         };
 
         if let Some(task) = ut_task {
-            let run = ut::run(
-                &mut turn_context,
-                c,
-                task,
-                turn_options,
-                &lifecycle_settings,
-            )
-            .await;
+            let run = prompt
+                .capture(ut::run(
+                    &mut turn_context,
+                    c,
+                    task,
+                    turn_options,
+                    &lifecycle_settings,
+                ))
+                .await;
             ut::print_report(&run.report);
             println!();
             continue;
         }
 
-        let turn = run_turn(&mut turn_context, c, input, turn_options).await;
+        let turn = prompt
+            .capture(run_turn(&mut turn_context, c, input, turn_options))
+            .await;
         match turn.result {
             Ok(()) if turn.edited => {
                 ut::gates_after_edits(&mut turn_context, &lifecycle_settings).await;
@@ -1206,6 +1216,7 @@ async fn process_ai_response(
         attempt += 1;
 
         let mut display = ui::ResponseDisplay::default();
+        let mut reasoning = ui::Reasoning::for_attempt();
         content_started = false;
         final_content.clear();
         tool_calls.clear();
@@ -1378,13 +1389,15 @@ async fn process_ai_response(
                         if let Some(reason) = &choice.finish_reason {
                             finish_reason = Some(reason.clone());
                         }
-                        if has_visible_text(&choice.delta.reasoning_content)
-                            || has_visible_text(&choice.delta.content)
+                        if has_visible_text(&choice.delta.content)
+                            || (reasoning.is_none()
+                                && has_visible_text(&choice.delta.reasoning_content))
                         {
                             dismiss_spinner(&mut spinner).await;
                         }
-                        // Handle reasoning content (thinking)
-                        if let Some(reasoning) = choice
+                        if let Some(panel) = &mut reasoning {
+                            panel.push(&choice.delta);
+                        } else if let Some(reasoning) = choice
                             .delta
                             .reasoning_content
                             .as_deref()
@@ -1596,6 +1609,9 @@ async fn process_ai_response(
             ));
         }
 
+        if let Some(panel) = reasoning {
+            panel.commit();
+        }
         break 'stream;
     }
 
@@ -2076,6 +2092,10 @@ fn show_help() {
     println!(
         "  {}      - Show or refresh compact project index",
         style("/index").yellow()
+    );
+    println!(
+        "  {}  - Toggle the last turn's reasoning panel (Ctrl+O)",
+        style("/reasoning").yellow()
     );
     println!(
         "  {}  - Show or set thinking level: /thinking low|medium|high|default",

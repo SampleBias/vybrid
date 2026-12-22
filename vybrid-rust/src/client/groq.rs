@@ -349,7 +349,29 @@ pub struct Delta {
     pub role: Option<String>,
     pub content: Option<String>,
     pub reasoning_content: Option<String>,
+    // Optional display metadata. Do not forward provider details over the mesh.
+    #[serde(skip_serializing)]
+    pub reasoning_summary: Option<Value>,
+    #[serde(skip_serializing)]
+    pub reasoning_details: Option<Value>,
     pub tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+impl Delta {
+    /// Only explicit summaries qualify. Ignore signatures, encrypted data,
+    /// unknown detail types and non-text metadata without rejecting the stream.
+    pub fn summaries(&self) -> impl Iterator<Item = &str> {
+        let direct = self.reasoning_summary.as_ref().and_then(Value::as_str);
+        direct.into_iter().chain(
+            self.reasoning_details
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(move |d| direct.is_none() && d["type"] == "reasoning.summary")
+                .filter_map(|d| d["summary"].as_str()),
+        )
+    }
 }
 
 /// Tool call delta in stream

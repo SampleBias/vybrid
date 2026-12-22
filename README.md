@@ -45,6 +45,7 @@ vybrid
 | --- | --- |
 | `/gitinit` | Initialize Git in the current directory |
 | `/menu` | Configure providers, models, and Rust LSP |
+| `/reasoning` | Expand or collapse the latest reasoning panel in chat (**Ctrl+O**) |
 | `/add <path>` | Add a file to the conversation |
 | `/ut <task>` | Run a task with checks and independent review |
 | `/mesh [task]` | Make this window Primary and open five Vybrid workers (experimental) |
@@ -58,6 +59,8 @@ vybrid
 | `exit` | Quit |
 
 For a task without interactive prompts: `vybrid run "Fix the failing build"`.
+
+When the provider sends a reasoning summary, it appears collapsed above `You>`. Press **Ctrl+O** while typing to toggle it without losing your draft. Use **PgUp** and **PgDn** for longer summaries. If the provider sends only the existing Thinking text, the panel is labeled **Thinking**. Toggling is local and leaves `/thinking` settings unchanged.
 
 If a response hits its output limit, Vybrid discards unfinished tool calls and keeps completed work. With Jev enabled, it asks Jev once per turn for a different model on the same provider. If routing is off, unavailable, or the replacement also hits the limit, you can choose another model for this turn or stop. For LM Studio, enter the ID of another loaded model. Your saved settings stay unchanged. Headless runs never prompt and get at most one recovery attempt per turn.
 

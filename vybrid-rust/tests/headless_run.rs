@@ -93,6 +93,7 @@ mod tests {{
 }
 
 enum Reply {
+    Delta(Value),
     Length(&'static str),
     TruncatedTool(&'static str, Value),
     Deferred(Arc<std::sync::atomic::AtomicBool>, &'static str),
@@ -234,6 +235,7 @@ fn read_json_request(stream: &mut TcpStream) -> Option<Value> {
 
 fn sse(reply: &Reply, number: usize) -> String {
     let (delta, finish) = match reply {
+        Reply::Delta(delta) => (delta.clone(), "stop"),
         Reply::Length(text) => (json!({"content": text}), "length"),
         Reply::Text(text) | Reply::Deferred(_, text) => (json!({"content": text}), "stop"),
         Reply::Tool(name, arguments) | Reply::TruncatedTool(name, arguments) => (

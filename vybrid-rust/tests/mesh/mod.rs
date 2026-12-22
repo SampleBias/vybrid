@@ -1155,7 +1155,7 @@ fn cancelling_during_planning_retains_completed_usage_and_counts_the_interruptio
 fn interactive_pty<'a>(
     sandbox: &'a Sandbox,
     provider: &Provider,
-) -> (Primary<'a>, fs::File, impl FnMut(&[u8])) {
+) -> (Primary<'a>, fs::File, impl FnMut(&[u8]) -> String) {
     use rustix::pty::{self, OpenptFlags};
     use rustix::termios::{tcsetwinsize, Winsize};
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
@@ -1216,8 +1216,9 @@ fn interactive_pty<'a>(
                 .windows(needle.len())
                 .position(|part| part == needle)
             {
+                let received = String::from_utf8_lossy(&pending[..n + needle.len()]).into_owned();
                 pending.drain(..n + needle.len());
-                break;
+                return received;
             }
             pending.extend(
                 rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -1232,6 +1233,104 @@ fn interactive_pty<'a>(
         }
     };
     (Primary { process, sandbox }, master, expect)
+}
+
+#[test]
+fn primary_reasoning_panel_preserves_drafts_and_never_sends_display_text() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            Reply::Delta(json!({
+                "reasoning_content":"alternate trace",
+                "reasoning_details":[
+                    {"type":"reasoning.encrypted","data":"opaque payload"},
+                    {"type":"reasoning.summary","summary":"Checked the target."}
+                ],
+                "content":"Ready now."
+            })),
+            Reply::Delta(
+                json!({"reasoning_content":"Visible thinking.", "content":"Second answer."}),
+            ),
+            Reply::Text("Plain answer."),
+        ],
+        vec![],
+    );
+    let (_session, mut master, mut expect) = interactive_pty(&sandbox, &provider);
+    expect(b"You>");
+    master.write_all(b"Inspect.\r").unwrap();
+    let folded = expect(b"Ctrl+O expand");
+    assert!(folded.contains("Ready now.") && folded.contains("▸ Reasoning summary"));
+    assert!(!folded.contains("Checked the target.") && !folded.contains("alternate trace"));
+    expect(b"You>");
+    master.write_all(b"/reasoning\r").unwrap();
+    expect(b"Ctrl+O collapse");
+    expect(b"Checked the target.");
+    expect(b"You>");
+    master.write_all(b"Next tas.\x1b[D\x0f").unwrap();
+    expect(b"Ctrl+O expand");
+    master.write_all(b"\x0f").unwrap();
+    expect(b"Checked the target.");
+    master.write_all(b"k\r").unwrap();
+    let next = expect(b"Ctrl+O expand");
+    assert!(next.contains("Second answer.") && next.contains("▸ Thinking"));
+    assert!(!next.contains("Visible thinking."));
+    expect(b"You>");
+    master.write_all(b"\x0f").unwrap();
+    expect(b"Visible thinking.");
+    master.write_all(b"Finish.\r").unwrap();
+    expect(b"Plain answer.");
+    assert!(!expect(b"You>").contains("Ctrl+O"));
+    master.write_all(b"/reasoning\r").unwrap();
+    expect(b"No reasoning summary is available");
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(last_message(&requests[1])["content"], "Next task.");
+    let history = requests[2]["messages"].to_string();
+    for hidden in [
+        "/reasoning",
+        "Checked the target.",
+        "alternate trace",
+        "opaque payload",
+        "Visible thinking.",
+    ] {
+        assert!(!history.contains(hidden));
+    }
+}
+
+#[test]
+fn primary_reasoning_panel_pages_and_resets_on_new_conversation() {
+    let sandbox = Sandbox::with_crate(true);
+    let summary = (1..=30)
+        .map(|n| format!("Result {n} verified."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let provider = Provider::start(
+        vec![Reply::Delta(
+            json!({"reasoning_summary": summary, "content":"Finished."}),
+        )],
+        vec![],
+    );
+    let (_session, mut master, mut expect) = interactive_pty(&sandbox, &provider);
+    expect(b"You>");
+    master.write_all(b"Check results.\r").unwrap();
+    expect(b"Ctrl+O expand");
+    expect(b"You>");
+    master.write_all(b"\x0f").unwrap();
+    let first = expect(b"1/2  PgUp/PgDn");
+    assert!(first.contains("Result 1 verified."));
+    assert!(!first.contains("Result 30 verified."));
+    master.write_all(b"\x1b[6~").unwrap();
+    expect(b"Result 30 verified.");
+    expect(b"2/2  PgUp/PgDn");
+    master.write_all(b"\x1b[5~").unwrap();
+    expect(b"Result 1 verified.");
+    expect(b"You>");
+    master.write_all(b"/new\r").unwrap();
+    expect(b"Started new conversation");
+    assert!(!expect(b"You>").contains("Reasoning summary"));
+    master.write_all(b"/reasoning\r").unwrap();
+    expect(b"No reasoning summary is available");
+    assert_eq!(provider.requests(Agent::Implementer).len(), 1);
 }
 
 #[test]

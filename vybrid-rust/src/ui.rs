@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use crate::lsp::{RustLspState, RustLspStatus};
 
 mod prompt;
+mod reasoning;
 mod response;
 pub use prompt::ChatPrompt;
+pub use reasoning::Reasoning;
 pub use response::ResponseDisplay;
 
 pub(crate) fn interactive_terminal() -> bool {

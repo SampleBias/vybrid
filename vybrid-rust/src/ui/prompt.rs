@@ -1,13 +1,15 @@
+use super::reasoning::{Panel, Reasoning};
 use console::{style, Term};
 use rustyline::completion::Completer;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::{Hint, Hinter};
 use rustyline::history::MemHistory;
-use rustyline::validate::Validator;
-use rustyline::{Context, Editor, Helper};
+use rustyline::validate::{ValidationContext, ValidationResult, Validator};
+use rustyline::{Context, Editor, EventHandler, Helper, KeyCode, KeyEvent, Modifiers};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::future::Future;
 use std::io;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -23,6 +25,7 @@ fn rule() -> String {
 struct Frame {
     columns: Cell<Option<u16>>,
     resized: Cell<bool>,
+    panel: Option<Panel>,
 }
 
 // Position in the draft, including the "You> " prefix. A column equal to
@@ -51,7 +54,15 @@ fn input_position(text: &str, columns: usize) -> (usize, usize) {
 }
 
 impl Helper for Frame {}
-impl Validator for Frame {}
+impl Validator for Frame {
+    fn validate(&self, _: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
+        // Remove the transient panel when the editor commits the input to scrollback.
+        if let Some(panel) = &self.panel {
+            panel.submit(true);
+        }
+        Ok(ValidationResult::Valid(None))
+    }
+}
 impl Completer for Frame {
     type Candidate = String;
 }
@@ -123,8 +134,9 @@ impl Highlighter for Frame {
             } else {
                 ""
             };
+            let panel = self.panel.as_ref().map(Panel::draw).unwrap_or_default();
             format!(
-                "{clear_below}{}\n{} ",
+                "{clear_below}{panel}{}\n{} ",
                 style(rule()).dim(),
                 style(LABEL).magenta().bold()
             )
@@ -144,6 +156,47 @@ pub struct ChatPrompt {
 }
 
 impl ChatPrompt {
+    /// Only ordinary interactive chat owns a reasoning panel and its key bindings.
+    pub fn primary() -> io::Result<Self> {
+        let mut prompt = Self::new()?;
+        if let Some(editor) = &mut prompt.editor {
+            let panel = Panel::default();
+            for key in [
+                KeyEvent::ctrl('O'),
+                KeyEvent::ctrl('L'),
+                KeyEvent(KeyCode::PageUp, Modifiers::NONE),
+                KeyEvent(KeyCode::PageDown, Modifiers::NONE),
+            ] {
+                editor.bind_sequence(key, EventHandler::Conditional(Box::new(panel.clone())));
+            }
+            editor.helper_mut().unwrap().panel = Some(panel);
+        }
+        Ok(prompt)
+    }
+
+    fn panel(&self) -> Option<&Panel> {
+        self.editor.as_ref()?.helper()?.panel.as_ref()
+    }
+
+    pub async fn capture<T>(&self, reply: impl Future<Output = T>) -> T {
+        let Some(panel) = self.panel() else {
+            return reply.await;
+        };
+        let (result, reasoning) = Reasoning::capture(reply).await;
+        panel.set(reasoning);
+        result
+    }
+
+    pub fn clear_reasoning(&self) {
+        if let Some(panel) = self.panel() {
+            panel.set(Reasoning::default());
+        }
+    }
+
+    pub fn toggle_reasoning(&self) -> bool {
+        self.panel().is_some_and(Panel::toggle)
+    }
+
     pub fn new() -> io::Result<Self> {
         let editor = if super::interactive_terminal() {
             // Always draw the frame. console::style handles color preferences separately.
@@ -164,6 +217,9 @@ impl ChatPrompt {
         if let Some(editor) = &mut self.editor {
             if let Some(frame) = editor.helper() {
                 frame.columns.set(None);
+                if let Some(panel) = &frame.panel {
+                    panel.submit(false);
+                }
             }
             match editor.readline("\nYou> ") {
                 Ok(line) => {
