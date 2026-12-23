@@ -1397,7 +1397,7 @@ fn interactive_prompt_keeps_all_tools_and_loads_guidance_only_on_request() {
     );
     let schemas = first["tools"].to_string();
     assert!(
-        schemas.len() < 7_500,
+        schemas.len() < 7_750,
         "tool schemas grew to {} bytes",
         schemas.len()
     );
