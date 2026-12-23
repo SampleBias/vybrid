@@ -80,6 +80,10 @@ If a response hits its output limit, Vybrid discards unfinished tool calls and k
 
 > **Mesh is experimental.** Review the changes your workers make before committing them.
 
+<p align="center">
+  <img src="assets/vybrid-mesh.png" alt="Vybrid Mesh dashboard while Primary plans the first wave, with five workers waiting and the mesh assembling" width="720" />
+</p>
+
 Vybrid 1.1.3 introduces mesh sessions. Start Vybrid inside a trusted Git checkout with a Cargo workspace. For a new project, enter `/gitinit` first. Use a Linux desktop with Rust Analyzer and a terminal that opens separate windows. Vybrid uses Foot on Wayland when installed at `/usr/bin/foot`, otherwise it tries `xdg-terminal-exec`. A custom launcher can be set with `VYBRID_MESH_TERMINAL`. Supply an absolute executable path that launches the given argument vector in a new window, preserving its working directory and environment.
 
 ```text
