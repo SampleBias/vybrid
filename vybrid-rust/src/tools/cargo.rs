@@ -129,6 +129,7 @@ fn summarize_json_diagnostics(json_lines: &str) -> Option<String> {
     let mut primary = Vec::new();
     let mut notes = Vec::new();
     let mut seen_codes = BTreeSet::new();
+    let mut seen_entries = BTreeSet::new();
 
     for line in json_lines.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -161,6 +162,7 @@ fn summarize_json_diagnostics(json_lines: &str) -> Option<String> {
             .unwrap_or("compiler diagnostic");
 
         let mut location = None;
+        let mut own_notes = Vec::new();
         if let Some(spans) = message.get("spans").and_then(Value::as_array) {
             for span in spans {
                 if span
@@ -179,13 +181,13 @@ fn summarize_json_diagnostics(json_lines: &str) -> Option<String> {
                     }
                     if let Some(label) = span.get("label").and_then(Value::as_str) {
                         if !label.is_empty() {
-                            notes.push(format!("- span note: {label}"));
+                            own_notes.push(format!("- span note: {label}"));
                         }
                     }
                     if let Some(replacement) =
                         span.get("suggested_replacement").and_then(Value::as_str)
                     {
-                        notes.push(format!("- suggested replacement: `{replacement}`"));
+                        own_notes.push(format!("- suggested replacement: `{replacement}`"));
                     }
                     break;
                 }
@@ -194,7 +196,13 @@ fn summarize_json_diagnostics(json_lines: &str) -> Option<String> {
 
         let code_text = code.map(|c| format!(" [{c}]")).unwrap_or_default();
         let loc_text = location.map(|l| format!(" at {l}")).unwrap_or_default();
-        primary.push(format!("- {level}{code_text}{loc_text}: {text}"));
+        let entry = format!("- {level}{code_text}{loc_text}: {text}");
+        // `--all-targets` compiles a library once per target, and every build
+        // reports the same diagnostic.
+        if !seen_entries.insert(entry.clone()) {
+            continue;
+        }
+        primary.push(entry);
 
         if let Some(children) = message.get("children").and_then(Value::as_array) {
             for child in children.iter().take(4) {
@@ -204,10 +212,11 @@ fn summarize_json_diagnostics(json_lines: &str) -> Option<String> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if !child_text.is_empty() {
-                    notes.push(format!("- {child_level}: {child_text}"));
+                    own_notes.push(format!("- {child_level}: {child_text}"));
                 }
             }
         }
+        notes.extend(own_notes);
     }
 
     if primary.is_empty() && notes.is_empty() {
@@ -539,6 +548,43 @@ mod tests {
         assert!(summary.contains("Rust diagnostic summary"));
         assert!(summary.contains("src/lib.rs:4:5"));
         assert!(summary.contains("E0502"));
+    }
+
+    fn diagnostic(target: &str, line: u32, message: &str) -> String {
+        format!(
+            r#"{{"reason":"compiler-message","target":{{"kind":["{target}"]}},"message":{{"level":"error","message":"{message}","code":{{"code":"E0502"}},"spans":[{{"file_name":"src/lib.rs","line_start":{line},"column_start":5,"is_primary":true,"label":"here"}}],"children":[{{"level":"help","message":"clone it"}}]}}}}"#
+        )
+    }
+
+    #[test]
+    fn json_summary_reports_a_diagnostic_once_across_targets() {
+        let lines = [
+            diagnostic("lib", 4, "borrow"),
+            diagnostic("test", 4, "borrow"),
+            diagnostic("lib", 9, "borrow"),
+        ]
+        .join("\n");
+        let summary = summarize_json_diagnostics(&lines).unwrap();
+        let count = |needle: &str| summary.matches(needle).count();
+        assert_eq!(count("- error [E0502] at src/lib.rs:4:5: borrow"), 1);
+        assert_eq!(count("- error [E0502] at src/lib.rs:9:5: borrow"), 1);
+        assert_eq!(count("- span note: here"), 2);
+        assert_eq!(count("- help: clone it"), 2);
+    }
+
+    #[test]
+    fn repeated_diagnostics_do_not_use_up_the_summary_limit() {
+        let shared = (1..=8).map(|line| diagnostic("lib", line, "shared"));
+        let repeated = (1..=8).map(|line| diagnostic("test", line, "shared"));
+        let test_only = (1..=6).map(|line| diagnostic("test", line, "test only"));
+        let lines = shared
+            .chain(repeated)
+            .chain(test_only)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary = summarize_json_diagnostics(&lines).unwrap();
+        assert_eq!(summary.matches(": shared").count(), 8);
+        assert_eq!(summary.matches(": test only").count(), 4);
     }
 
     #[test]
