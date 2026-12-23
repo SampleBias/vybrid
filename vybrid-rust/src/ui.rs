@@ -304,12 +304,13 @@ fn format_rust_lsp_indicator(status: &RustLspStatus) -> String {
 
 /// Display the Vybrid terminal banner.
 pub fn display_banner() {
-    const BANNER: &str = r#"██╗   ██╗██╗   ██╗██████╗ ██████╗ ██╗██████╗
-██║   ██║╚██╗ ██╔╝██╔══██╗██╔══██╗██║██╔══██╗
-██║   ██║ ╚████╔╝ ██████╔╝██████╔╝██║██║  ██║
-╚██╗ ██╔╝  ╚██╔╝  ██╔══██╗██╔══██╗██║██║  ██║
- ╚████╔╝    ██║   ██████╔╝██║  ██║██║██████╔╝
-  ╚═══╝     ╚═╝   ╚═════╝ ╚═╝  ╚═╝╚═╝╚═════╝"#;
+    const BANNER: &str = r#"━━━┓ ┏━━━           ━━━┓            •    ━━━┓
+   ┃ ┃      ━┓ ┏━      ┃            ┃       ┃
+   ┃ ┃       ┃ ┃       ┣━━━┓  ┏━━┓  ┃ ┏━━━━━┫
+   ┃ ┃       ┃ ┃       ┃   ┃  ┃     ┃ ┃     ┃
+   ┗━┛       ┗━┫       ┗━━━┛  ┛     ┃ ┗━━━━━┛
+               ┃
+              ━┛"#;
     let width = BANNER
         .lines()
         .map(console::measure_text_width)

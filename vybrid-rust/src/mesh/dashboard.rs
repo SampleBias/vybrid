@@ -156,10 +156,11 @@ fn warmup_lines(v: &View, width: usize, rows: usize, frame: u64) -> Vec<(Color, 
 fn header(online: usize, seconds: u64, width: usize, available: usize) -> Vec<(Color, String)> {
     #[rustfmt::skip]
     const VYBRID: &[&str] = &[
-        " ┓┏  ┓   • ┓",
-        " ┃┃┓┏┣┓┏┓┓┏┫",
-        " ┗┛┗┫┗┛┛ ┗┗┻",
-        "    ┛",
+        "━┓ ┏━       ━┓       •  ━┓",
+        " ┃ ┃  ━┓ ┏━  ┣━┓ ┏━┓ ┃ ┏━┫",
+        " ┃ ┃   ┃ ┃   ┃ ┃ ┃   ┃ ┃ ┃",
+        " ┗━┛   ┗━┫   ┗━┛ ┛   ┃ ┗━┛",
+        "        ━┛",
     ];
     const PLAIN: &[&str] = &["       ", " VYBRID", "       "];
     const MESH: [&str; 3] = ["┳┳┓   ┓", "┃┃┃┏┓┏┣┓", "┛ ┗┗ ┛┛┗"];
@@ -178,8 +179,8 @@ fn header(online: usize, seconds: u64, width: usize, available: usize) -> Vec<(C
             (ACCENT, format!("{}   {}   {status}", brand[1], MESH[1])),
             (ACCENT, format!("{}   {}", brand[2], MESH[2])),
         ];
-        if let Some(&tail) = brand.get(3) {
-            lines.push((ACCENT, tail.to_owned()));
+        for tail in brand.iter().skip(3) {
+            lines.push((ACCENT, (*tail).to_owned()));
         }
         return lines;
     }
@@ -612,12 +613,18 @@ mod tests {
 
     #[test]
     fn wordmark_keeps_status_visible_and_falls_back_in_tight_spaces() {
-        for (width, available, rows, offset) in [(65, 4, 4, 15), (60, 4, 3, 10), (79, 3, 3, 10)] {
+        let wide = header(5, 72, 79, 5);
+        assert_eq!(wide.len(), 5);
+        assert_eq!(wide[3].1, " ┗━┛   ┗━┫   ┗━┛ ┛   ┃ ┗━┛");
+        assert_eq!(wide[4].1, "        ━┛");
+        for (width, available, rows, offset) in [
+            (79, 5, 5, 29),
+            (65, 4, 3, 10),
+            (60, 4, 3, 10),
+            (79, 3, 3, 10),
+        ] {
             let art = header(5, 72, width, available);
             assert_eq!(art.len(), rows);
-            if rows == 4 {
-                assert_eq!(art[3], (ACCENT, "    ┛".to_owned()));
-            }
             for ((color, line), glyphs) in art.iter().zip(["┳┳┓   ┓", "┃┃┃┏┓┏┣┓", "┛ ┗┗ ┛┛┗"])
             {
                 assert_eq!(*color, ACCENT);
