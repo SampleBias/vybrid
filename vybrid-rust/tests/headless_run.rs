@@ -911,6 +911,34 @@ fn lifecycle_repairs_a_failing_gate_then_accepts_on_a_verifier_pass() {
 }
 
 #[test]
+fn lifecycle_accepts_a_pass_whose_verifier_writes_finding_none() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            write_lib(fixed_lib()),
+            Reply::Text("Added clamp_percent with a test."),
+        ],
+        vec![Reply::Text(
+            "The clamp covers both bounds.\n\nVERDICT: PASS\nFINDING: None\nSUMMARY: The change meets the requirements.",
+        )],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "--ut", "--report"])
+        .arg(sandbox.report_path())
+        .arg("Add clamp_percent(value: i32) -> u8 that clamps to 0..=100, with a test."));
+
+    assert_eq!(output.status.code(), Some(0));
+    let report = sandbox.report();
+    let lifecycle = &report["lifecycle"];
+    assert_eq!(lifecycle["decision"], "ACCEPT");
+    assert_eq!(lifecycle["score"], 100);
+    assert_eq!(lifecycle["repairs"], 0);
+    assert_eq!(lifecycle["review"]["verdict"], "PASS");
+    assert_eq!(lifecycle["review"]["findings"], json!([]));
+}
+
+#[test]
 fn lifecycle_rejects_on_a_verifier_failure_when_no_repair_turn_is_left() {
     let sandbox = Sandbox::with_crate(true);
     let provider = Provider::start(

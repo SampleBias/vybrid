@@ -42,7 +42,7 @@ VERDICT: <PASS, FAIL or BLOCKED>
 FINDING: <critical, high, medium or low> | <correctness, rust_safety, testing, maintainability, security or reliability> | <path:line> | <the defect and how to reproduce it>
 SUMMARY: <one or two sentences>
 
-Write one FINDING line per defect and none when there are no defects. PASS means the requirements are met and you found no critical or high defect.";
+Write one FINDING line per defect. When you found no defect, write the single line `FINDING: none`. PASS means the requirements are met and you found no critical or high defect.";
 
 const IMPLEMENT_CARD: &str = "\
 [Vybrid lifecycle: implement]
@@ -441,10 +441,15 @@ fn label_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 
 /// Read the verifier's closing block. Anything that does not follow the format
 /// yields a blocked review: a verdict or finding is never guessed.
+///
+/// `FINDING: none` states that there are no findings. So does a `FINDING:`
+/// line with no value, but only when a SUMMARY line follows it: a reply that
+/// stops at the label may have been cut off before a real finding.
 pub fn parse_review(text: &str) -> Review {
     let mut verdict = None;
     let mut findings = Vec::new();
     let mut summary = String::new();
+    let mut open_finding = false;
     for line in text.lines() {
         if let Some(value) = label_value(line, "VERDICT:") {
             verdict = Some(match value.to_ascii_uppercase().trim_end_matches('.') {
@@ -458,6 +463,13 @@ pub fn parse_review(text: &str) -> Review {
                 }
             });
         } else if let Some(value) = label_value(line, "FINDING:") {
+            if value.is_empty() {
+                open_finding = true;
+                continue;
+            }
+            if value.trim_end_matches('.').eq_ignore_ascii_case("none") {
+                continue;
+            }
             let fields: Vec<&str> = value.splitn(4, '|').map(str::trim).collect();
             let parsed = match fields.as_slice() {
                 [severity, category, location, summary] if !summary.is_empty() => {
@@ -482,7 +494,11 @@ pub fn parse_review(text: &str) -> Review {
             }
         } else if let Some(value) = label_value(line, "SUMMARY:") {
             summary = value.to_owned();
+            open_finding = false;
         }
+    }
+    if open_finding {
+        return Review::blocked("the verifier's reply ended at a FINDING line with no value");
     }
     match verdict {
         Some(verdict) => Review {
@@ -1617,6 +1633,40 @@ mod tests {
             "VERDICT: PASS\nFINDING: severe | correctness | a.rs:1 | bad severity",
             "VERDICT: PASS\nFINDING: high | style | a.rs:1 | bad category",
             "VERDICT: PASS\nFINDING: high | correctness | a.rs:1",
+        ] {
+            let parsed = parse_review(malformed);
+            assert_eq!(parsed.verdict, Verdict::Blocked, "{malformed}");
+            assert!(parsed.findings.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stated_absence_of_findings_is_not_a_malformed_finding() {
+        for reply in [
+            "VERDICT: PASS\nFINDING: none\nSUMMARY: ok",
+            "VERDICT: PASS\nFINDING: None.\nSUMMARY: ok",
+            "VERDICT: PASS\n`FINDING: none`\nSUMMARY: ok",
+            "VERDICT: PASS\nFINDING: \nSUMMARY: ok",
+        ] {
+            let parsed = parse_review(reply);
+            assert_eq!(parsed.verdict, Verdict::Pass, "{reply}");
+            assert!(parsed.findings.is_empty(), "{reply}");
+            assert_eq!(parsed.summary, "ok", "{reply}");
+        }
+
+        let failed = parse_review("VERDICT: FAIL\nFINDING: none\nSUMMARY: broken");
+        assert_eq!(failed.verdict, Verdict::Fail);
+        let mixed = parse_review(
+            "VERDICT: PASS\nFINDING: none\nFINDING: high | correctness | a.rs:1 | wrong sum\nSUMMARY: ok",
+        );
+        assert_eq!(mixed.findings.len(), 1);
+        assert_eq!(mixed.findings[0].severity, Severity::High);
+
+        for malformed in [
+            "VERDICT: PASS\nFINDING:",
+            "VERDICT: PASS\nSUMMARY: ok\nFINDING:",
+            "VERDICT: PASS\nFINDING: none found\nSUMMARY: ok",
+            "VERDICT: PASS\nFINDING: n/a\nSUMMARY: ok",
         ] {
             let parsed = parse_review(malformed);
             assert_eq!(parsed.verdict, Verdict::Blocked, "{malformed}");
