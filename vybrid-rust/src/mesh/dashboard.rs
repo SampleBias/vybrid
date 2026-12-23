@@ -61,6 +61,98 @@ fn elapsed(seconds: u64) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
+fn warming(v: &View) -> bool {
+    v.busy && v.workers.iter().all(|worker| worker.assignment.is_none())
+}
+
+fn warmup_detail(v: &View) -> String {
+    if v.workers
+        .iter()
+        .any(|worker| worker.status == Status::Disconnected)
+    {
+        return "A link failed · /mesh retry".into();
+    }
+    let seconds = v.progress.elapsed().as_secs();
+    let detail = if v.phase == "Waiting for five workers" {
+        "Linking the five nodes"
+    } else if v.phase == "Checking baseline" {
+        "Checking the workspace before the first wave"
+    } else if v.phase == "Primary planning" {
+        "Primary is composing the first wave"
+    } else if v.phase.starts_with("Correcting invalid plan") {
+        v.phase.as_str()
+    } else {
+        "Mesh is warming up"
+    };
+    format!("{detail} · {seconds}s")
+}
+
+fn mesh_frame(frame: usize) -> [&'static str; 4] {
+    const FRAMES: [[&str; 4]; 6] = [
+        [
+            "         o         ",
+            "                   ",
+            "    o         o    ",
+            "       o   o       ",
+        ],
+        [
+            "         o         ",
+            "       /           ",
+            "    o         o    ",
+            "       o   o       ",
+        ],
+        [
+            "         o         ",
+            "       /   \\       ",
+            "    o         o    ",
+            "       o   o       ",
+        ],
+        [
+            "         o         ",
+            "       /   \\       ",
+            "    o─────────o    ",
+            "       o   o       ",
+        ],
+        [
+            "         o         ",
+            "       /   \\       ",
+            "    o─────────o    ",
+            "       o───o       ",
+        ],
+        [
+            "         o         ",
+            "       /   \\       ",
+            "    o────┼────o    ",
+            "       o───o       ",
+        ],
+    ];
+    FRAMES[frame % FRAMES.len()]
+}
+
+/// Spare rows under the status block while Primary is still composing work.
+///
+/// Six or more rows include the mesh. Two to five rows are the captions only.
+fn warmup_lines(v: &View, width: usize, rows: usize, frame: u64) -> Vec<(Color, String)> {
+    if !warming(v) || rows < 2 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if rows >= 6 {
+        for row in mesh_frame(frame as usize) {
+            lines.push((ACCENT, fit(&format!(" {row}"), width)));
+        }
+    }
+    let captions = rows - lines.len();
+    if captions >= 1 {
+        lines.push((MINT, fit(" ASSEMBLING MESH", width)));
+    }
+    if captions >= 2 {
+        lines.push((MUTED, fit(&format!(" {}", warmup_detail(v)), width)));
+    }
+    lines.truncate(rows);
+    lines
+}
+
 fn header(online: usize, seconds: u64, width: usize, available: usize) -> Vec<(Color, String)> {
     #[rustfmt::skip]
     const VYBRID: &[&str] = &[
@@ -296,6 +388,7 @@ pub(super) struct Dashboard {
     inspect: bool,
     mode: Mode,
     notice: String,
+    warming: bool,
 }
 
 impl Drop for Dashboard {
@@ -322,6 +415,7 @@ impl Dashboard {
             inspect: false,
             mode: Mode::Browse,
             notice: String::new(),
+            warming: false,
         };
         execute!(
             io::stdout(),
@@ -378,6 +472,9 @@ impl Dashboard {
                 ..0,
                 header(v.online(), v.started.elapsed().as_secs(), width, available),
             );
+            let spare = content_height.saturating_sub(body.len());
+            let frame = (v.progress.elapsed().as_millis() / 200) as u64;
+            body.extend(warmup_lines(v, width, spare, frame));
             body
         };
         lines.resize(content_height, (TEXT, String::new()));
@@ -405,11 +502,14 @@ impl Dashboard {
         let mut last = Instant::now();
         let mut redraw = true;
         loop {
-            if redraw
-                || last.elapsed() >= Duration::from_secs(1)
-                || updates.has_changed().unwrap_or(false)
-            {
+            let refresh = if self.warming {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(1)
+            };
+            if redraw || last.elapsed() >= refresh || updates.has_changed().unwrap_or(false) {
                 let view = updates.borrow_and_update().clone();
+                self.warming = warming(&view);
                 self.draw(&view)?;
                 last = Instant::now();
                 redraw = false;
@@ -535,6 +635,66 @@ mod tests {
                 " VYBRID   MESH   Primary    5/5 online    UT on    01:12"
             );
         }
+    }
+
+    fn planning_view() -> View {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::Config::load_in(dir.path().into(), false).unwrap();
+        config.llm_provider = crate::LlmProvider::Groq;
+        config.groq_api_key = Some("test-credential".into());
+        config.override_active_model("openai/gpt-oss-120b".into());
+        let pin = super::super::Selection::from_config(&config).unwrap();
+        let board = Board::new(pin, dir.path().into());
+        board.update(|view| {
+            view.busy = true;
+            view.phase = "Primary planning".into();
+            view.goal = "optimize the game".into();
+            for worker in &mut view.workers {
+                worker.set(Status::Idle, "Awaiting assignment");
+            }
+        });
+        board.view()
+    }
+
+    #[test]
+    fn warmup_fills_spare_rows_until_a_worker_is_assigned() {
+        let view = planning_view();
+        let lines = warmup_lines(&view, 80, 12, 5);
+        assert!(lines.len() >= 6, "{}", lines.len());
+        assert!(lines.len() <= 12);
+        assert!(lines
+            .iter()
+            .any(|(_, line)| line.contains("ASSEMBLING MESH")));
+        assert!(lines
+            .iter()
+            .any(|(_, line)| { line.contains("Primary is composing the first wave") }));
+        assert!(lines.iter().all(|(_, line)| line.width() <= 80));
+        for row in mesh_frame(5) {
+            assert!(row.width() <= 40, "{row}");
+        }
+
+        let mut assigned = view.clone();
+        assigned.workers[0].assignment = Some(super::super::Assignment {
+            id: 1,
+            title: "First wave".into(),
+            instructions: "Build the path".into(),
+            files: vec!["src/lib.rs".into()],
+            depends_on: vec![],
+            evidence: "compiles".into(),
+            done_when: "the file builds".into(),
+        });
+        assert!(warmup_lines(&assigned, 80, 12, 5).is_empty());
+    }
+
+    #[test]
+    fn short_warmup_is_captions_only() {
+        let view = planning_view();
+        let lines = warmup_lines(&view, 80, 4, 0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].1.contains("ASSEMBLING MESH"));
+        assert!(lines[1].1.contains("Primary is composing the first wave"));
+        assert!(lines.iter().all(|(_, line)| !line.contains("o────")));
+        assert!(warmup_lines(&view, 80, 1, 0).is_empty());
     }
 
     #[test]
