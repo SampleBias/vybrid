@@ -222,12 +222,14 @@ impl Lifecycle<'_> {
                 ))
             }
         };
+        let context = lifecycle::review_context(baseline, candidate).await.ok();
         let prompt = lifecycle::verifier_prompt(
             self.root,
             self.requirements,
             &baseline.id,
             &candidate.id,
             gates,
+            context.as_deref(),
             &diff,
         );
         let mut spinner = ui::SpinnerGuard::status("verifier");

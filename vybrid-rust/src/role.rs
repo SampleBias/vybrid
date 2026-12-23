@@ -205,7 +205,11 @@ mod tests {
             .iter()
             .map(|tool| tool.function.name.as_str())
             .collect();
-        assert!(names.contains(&"read_file") && names.contains(&"run_cargo"));
+        assert!(
+            names.contains(&"read_file")
+                && names.contains(&"read_project_index")
+                && names.contains(&"run_cargo")
+        );
         for mutator in [
             "edit_file",
             "create_file",

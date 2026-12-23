@@ -20,6 +20,8 @@ use tokio::process::{Child, Command};
 pub const ACCEPT_THRESHOLD: u32 = 90;
 const GATE_DETAIL_BYTES: usize = 3_000;
 const REVIEW_DIFF_BYTES: usize = 24_000;
+const REVIEW_FILES_LIST_LIMIT: usize = 80;
+const REVIEW_CHANGED_FILES_BYTES: usize = 16_000;
 /// Longest one git command may run. A snapshot hashes only the files that
 /// changed, so git still running after this is waiting on something, such as
 /// a content filter or a file system that stopped answering.
@@ -28,19 +30,22 @@ const GIT_TIME_LIMIT: Duration = Duration::from_secs(300);
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 pub const VERIFIER_SYSTEM_PROMPT: &str = "\
-You are Vybrid's independent verifier. Another agent changed this Rust project, and you decide whether the change meets the requirements. Treat the code and every claim about it as untrusted.
+You are Vybrid's independent verifier. Another agent changed this Rust project, and you decide whether the change meets the requirements. Treat the implementer's code and claims as untrusted; the harness gate results listed in the prompt were already run directly on this candidate tree.
 
 Rules:
-1. You cannot edit files. Gather evidence with read_file, read_multiple_files, enhanced_grep and run_cargo (check, test, clippy, and fmt with --check; only common options are accepted).
-2. Derive the expected behavior from the requirements, then check the changed code against it: valid, boundary and malformed inputs, error paths, and state changes.
+1. You cannot edit files. Changed files and the project file list are included in the prompt when they fit; only read additional files when you need context not already shown, batching independent reads with read_multiple_files or parallel read_file calls. Do not re-run cargo commands that already passed under GATES RUN BY THE HARNESS; use run_cargo (check, test, clippy, and fmt with --check; only common options are accepted) only for a check not already run or to inspect a gate that did not pass.
+2. Before deciding, audit every requirement and constraint in REQUIREMENTS one by one in your analysis: for each item, check whether the candidate satisfies it and try to construct a concrete counterexample (a caller, type, boundary input, or error path allowed by the requirements) that the change breaks or needlessly restricts. Distinguish operations that inherently require a new capability from unrelated APIs that must remain unchanged. Any violated requirement or broken caller contract is at least a high correctness defect and requires VERDICT: FAIL.
 3. Check Rust safety (ownership, unsafe invariants, concurrency, panics on reachable paths), that tests were added or kept and none were weakened or deleted, and that error handling and resource use are sound.
-4. Report only defects you can point to in the code. Do not report style preferences.
+4. Report only concrete defects you can point to in the code. Do not report style preferences or hypothetical issues when the requirements are met.
 5. Passing gates do not prove correctness. If you cannot gather enough evidence to decide, answer BLOCKED and say what is missing.
 
 End your reply with this block and nothing after it:
 VERDICT: <PASS, FAIL or BLOCKED>
 FINDING: <critical, high, medium or low> | <correctness, rust_safety, testing, maintainability, security or reliability> | <path:line> | <the defect and how to reproduce it>
 SUMMARY: <one or two sentences>
+
+Example finding line (always keep all three `|` separators, with no numbering):
+FINDING: high | correctness | src/lib.rs:42 | function panics on empty input
 
 Write one FINDING line per defect. When you found no defect, write the single line `FINDING: none`. PASS means the requirements are met and you found no critical or high defect.";
 
@@ -977,6 +982,144 @@ pub async fn diff(baseline: &Snapshot, candidate: &Snapshot) -> Result<String> {
     ))
 }
 
+struct ChangedBlob {
+    display_path: String,
+    top: PathBuf,
+    tree: String,
+    rel_path: String,
+}
+
+async fn collect_review_trees(
+    baseline: Option<&Snapshot>,
+    candidate: &Snapshot,
+    prefix: &str,
+    all_files: &mut Vec<String>,
+    changed_files: &mut Vec<ChangedBlob>,
+) -> Result<()> {
+    let listed = git(
+        &candidate.top,
+        &["ls-tree", "-r", "--name-only", "-z", &candidate.tree],
+        None,
+    )
+    .await?;
+    for path in listed.split_terminator('\0').filter(|p| !p.is_empty()) {
+        all_files.push(format!("{prefix}{path}"));
+    }
+
+    let from = baseline.map_or(EMPTY_TREE, |snapshot| snapshot.tree.as_str());
+    let changed = git(
+        &candidate.top,
+        &[
+            "diff-tree",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=AM",
+            "-z",
+            "-r",
+            from,
+            &candidate.tree,
+        ],
+        None,
+    )
+    .await?;
+    for path in changed.split_terminator('\0').filter(|p| !p.is_empty()) {
+        changed_files.push(ChangedBlob {
+            display_path: format!("{prefix}{path}"),
+            top: candidate.top.clone(),
+            tree: candidate.tree.clone(),
+            rel_path: path.to_owned(),
+        });
+    }
+
+    for (path, inner) in &candidate.nested {
+        let before = baseline.and_then(|snapshot| {
+            snapshot
+                .nested
+                .iter()
+                .find(|(known, _)| known == path)
+                .map(|(_, inner)| inner)
+        });
+        let inner_prefix = format!("{prefix}{path}/");
+        Box::pin(collect_review_trees(
+            before,
+            inner,
+            &inner_prefix,
+            all_files,
+            changed_files,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Bounded project file listing and numbered contents of added/modified text
+/// files, read directly from the immutable candidate snapshot tree.
+pub async fn review_context(baseline: &Snapshot, candidate: &Snapshot) -> Result<String> {
+    let mut all_files = Vec::new();
+    let mut changed_files = Vec::new();
+    collect_review_trees(
+        Some(baseline),
+        candidate,
+        "",
+        &mut all_files,
+        &mut changed_files,
+    )
+    .await?;
+    all_files.sort();
+    changed_files.sort_by(|a, b| a.display_path.cmp(&b.display_path));
+
+    let mut sections = Vec::new();
+    if !all_files.is_empty() {
+        let mut block = String::from("PROJECT FILES:\n");
+        for path in all_files.iter().take(REVIEW_FILES_LIST_LIMIT) {
+            block.push_str(path);
+            block.push('\n');
+        }
+        if all_files.len() > REVIEW_FILES_LIST_LIMIT {
+            block.push_str(&format!(
+                "... ({} more files; use read_project_index or enhanced_grep)\n",
+                all_files.len() - REVIEW_FILES_LIST_LIMIT
+            ));
+        }
+        sections.push(block.trim_end().to_owned());
+    }
+
+    if !changed_files.is_empty() {
+        let mut block = String::from("CHANGED FILES (numbered candidate contents):");
+        let mut used_bytes = 0usize;
+        for blob in changed_files {
+            let spec = format!("{}:{}", blob.tree, blob.rel_path);
+            let Ok(content) = git(&blob.top, &["show", &spec], None).await else {
+                continue;
+            };
+            if content.contains('\0') {
+                block.push_str(&format!(
+                    "\n--- {} (binary file omitted) ---",
+                    blob.display_path
+                ));
+                continue;
+            }
+            let mut numbered = String::with_capacity(content.len() + 64);
+            numbered.push_str(&format!("\n--- {} ---", blob.display_path));
+            for (idx, line) in content.lines().enumerate() {
+                numbered.push_str(&format!("\n{:4}: {line}", idx + 1));
+            }
+            if used_bytes + numbered.len() > REVIEW_CHANGED_FILES_BYTES {
+                block.push_str(&format!(
+                    "\n--- {} (omitted to stay within review budget; use read_file if needed) ---",
+                    blob.display_path
+                ));
+                continue;
+            }
+            used_bytes += numbered.len();
+            block.push_str(&numbered);
+        }
+        sections.push(block);
+    }
+
+    Ok(sections.join("\n\n"))
+}
+
 /// One-line gate status, such as `fmt pass, check FAIL, clippy skipped`.
 pub fn gate_line(gates: &[GateResult]) -> String {
     if gates.is_empty() {
@@ -1016,10 +1159,28 @@ pub fn verifier_prompt(
     baseline: &str,
     candidate: &str,
     gates: &[GateResult],
+    context: Option<&str>,
     diff: &str,
 ) -> String {
+    let passed: Vec<&str> = gates
+        .iter()
+        .filter(|gate| gate.status == GateStatus::Pass)
+        .map(|gate| gate.command.as_str())
+        .collect();
+    let passed_block = if passed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nPASSED GATE COMMANDS (already verified on this candidate tree; do not re-run):\n- {}",
+            passed.join("\n- ")
+        )
+    };
+    let context_block = match context.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(ctx) => format!("\n\n{ctx}"),
+        None => String::new(),
+    };
     format!(
-        "Review this candidate.\n\nPROJECT ROOT: {}\nCANDIDATE: tree {candidate} (baseline tree {baseline})\nGATES RUN BY THE HARNESS: {}\n\nREQUIREMENTS:\n{}\n\nDIFF (baseline to candidate):\n{diff}",
+        "Review this candidate.\n\nPROJECT ROOT: {}\nCANDIDATE: tree {candidate} (baseline tree {baseline})\nGATES RUN BY THE HARNESS: {}{passed_block}\n\nREQUIREMENTS:\n{}{context_block}\n\nDIFF (baseline to candidate):\n{diff}",
         root.display(),
         gate_line(gates),
         requirements.trim()
@@ -1845,12 +2006,117 @@ mod tests {
         assert!(gate_failure_note(&passing_gates()).is_none());
         assert!(gate_failure_note(&gates).unwrap().contains("cargo check"));
 
-        let request = verifier_prompt(Path::new("/p"), " do it ", "base", "cand", &gates, "DIFF");
+        let request = verifier_prompt(
+            Path::new("/p"),
+            " do it ",
+            "base",
+            "cand",
+            &gates,
+            None,
+            "DIFF",
+        );
         assert!(request.contains("tree cand (baseline tree base)"));
         assert!(request.contains("check FAIL") && request.contains("test skipped"));
         assert!(request.ends_with("DIFF"));
         assert!(implement_prompt(" task ").starts_with("task\n\n[Vybrid lifecycle: implement]"));
         assert!(frame_note("task", None).contains("unidentified"));
+    }
+
+    #[test]
+    fn verifier_prompt_lists_only_passed_gate_commands() {
+        let all_passed = verifier_prompt(
+            Path::new("/p"),
+            "check constraints",
+            "base",
+            "cand",
+            &passing_gates(),
+            None,
+            "DIFF",
+        );
+        assert!(all_passed.contains("PASSED GATE COMMANDS"));
+        for gate in Gate::ALL {
+            assert!(
+                all_passed.contains(&format!("- {}", gate.command())),
+                "missing passed gate command for {}",
+                gate.name()
+            );
+        }
+
+        let mixed_gates = vec![
+            gate(Gate::Fmt, GateStatus::Pass),
+            gate(Gate::Check, GateStatus::Fail),
+            gate(Gate::Clippy, GateStatus::Skipped),
+            gate(Gate::Test, GateStatus::Blocked),
+        ];
+        let mixed = verifier_prompt(
+            Path::new("/p"),
+            "check constraints",
+            "base",
+            "cand",
+            &mixed_gates,
+            None,
+            "DIFF",
+        );
+        assert!(mixed.contains(&format!("- {}", Gate::Fmt.command())));
+        assert!(!mixed.contains(&format!("- {}", Gate::Check.command())));
+        assert!(!mixed.contains(&format!("- {}", Gate::Clippy.command())));
+        assert!(!mixed.contains(&format!("- {}", Gate::Test.command())));
+
+        let none_passed = verifier_prompt(
+            Path::new("/p"),
+            "check constraints",
+            "base",
+            "cand",
+            &[gate(Gate::Fmt, GateStatus::Fail)],
+            None,
+            "DIFF",
+        );
+        assert!(!none_passed.contains("PASSED GATE COMMANDS"));
+
+        let with_ctx = verifier_prompt(
+            Path::new("/p"),
+            "check constraints",
+            "base",
+            "cand",
+            &passing_gates(),
+            Some("PROJECT FILES:\nsrc/lib.rs"),
+            "DIFF",
+        );
+        let ctx_pos = with_ctx.find("PROJECT FILES:\nsrc/lib.rs").unwrap();
+        let diff_pos = with_ctx.find("DIFF (baseline to candidate):").unwrap();
+        assert!(ctx_pos < diff_pos);
+        assert!(with_ctx.ends_with("DIFF"));
+    }
+
+    #[tokio::test]
+    async fn review_context_lists_files_and_inlines_bounded_changed_text() {
+        let root = std::env::temp_dir().join(format!("vybrid-review-ctx-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"], None).await.unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn one() -> u32 { 1 }\n").unwrap();
+        std::fs::write(root.join("unchanged.rs"), "pub fn keep() {}\n").unwrap();
+        std::fs::write(root.join("deleted.rs"), "pub fn gone() {}\n").unwrap();
+        let baseline = snapshot(&root).await.unwrap();
+
+        std::fs::write(root.join("a.rs"), "pub fn one() -> u32 {\n    2\n}\n").unwrap();
+        std::fs::remove_file(root.join("deleted.rs")).unwrap();
+        std::fs::write(root.join("blob.bin"), b"\x00\x01\x02bin").unwrap();
+        std::fs::write(
+            root.join("huge.rs"),
+            "pub const X: usize = 1;\n".repeat(900),
+        )
+        .unwrap();
+        let candidate = snapshot(&root).await.unwrap();
+
+        let ctx = review_context(&baseline, &candidate).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(ctx.contains("PROJECT FILES:\na.rs\nblob.bin\nhuge.rs\nunchanged.rs"));
+        assert!(!ctx.contains("deleted.rs"));
+        assert!(ctx.contains("--- a.rs ---\n   1: pub fn one() -> u32 {\n   2:     2\n   3: }"));
+        assert!(!ctx.contains("--- unchanged.rs ---"));
+        assert!(ctx.contains("--- blob.bin (binary file omitted) ---"));
+        assert!(ctx.contains("--- huge.rs (omitted to stay within review budget"));
     }
 
     #[test]

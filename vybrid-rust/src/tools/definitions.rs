@@ -58,6 +58,7 @@ pub fn get_tools_for_profile(profile: ToolProfile) -> Vec<Tool> {
             "read_file",
         ],
         ToolProfile::Verify => &[
+            "read_project_index",
             "read_file",
             "read_multiple_files",
             "enhanced_grep",
