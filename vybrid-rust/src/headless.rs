@@ -142,6 +142,13 @@ async fn run_task(mut config: Config, args: RunArgs) -> Result<ExitCode, String>
             )
             .await;
     }
+    let review_ctx = (role == AgentRole::Implementer && !args.ut).then(|| {
+        std::sync::Arc::new(crate::tools::review::ReviewContext::new(
+            config.vybrid_dir.join("evidence"),
+            config.active_model_id(),
+            &settings,
+        ))
+    });
     let mut conversation = Conversation::new(&system_prompt);
     let mut tool_runtime = ToolRuntime {
         rust_lsp: Some(rust_lsp.clone()),
@@ -151,6 +158,8 @@ async fn run_task(mut config: Config, args: RunArgs) -> Result<ExitCode, String>
         task_id: None,
         role,
         interactive_chat: false,
+        review: review_ctx.clone(),
+        ut_managed: args.ut,
     };
     println!(
         "{}",
@@ -180,10 +189,29 @@ async fn run_task(mut config: Config, args: RunArgs) -> Result<ExitCode, String>
         ut::print_report(&run.report);
         (run.ledger, run.model, run.agent_error, Some(run.report))
     } else {
+        if let Some(review_ctx) = review_ctx.as_ref() {
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            review_ctx.begin_turn(&root, &task).await;
+        }
         let turn = run_turn(&mut ctx, &client, &task, options).await;
         let error = turn.result.err().map(|error| format!("{error:#}"));
         if let Some(message) = &error {
             ui::print_error(&format!("AI error: {message}"));
+        } else if role == AgentRole::Implementer {
+            let last_reply = ctx
+                .conversation
+                .messages
+                .last()
+                .filter(|message| message.role == "assistant")
+                .and_then(|message| message.content.clone());
+            ut::post_turn_checks(
+                &mut ctx,
+                &settings,
+                turn.edited,
+                false,
+                last_reply.as_deref(),
+            )
+            .await;
         }
         (turn.ledger, turn.model, error, None)
     };
@@ -194,12 +222,14 @@ async fn run_task(mut config: Config, args: RunArgs) -> Result<ExitCode, String>
 
     let final_message = conversation
         .messages
-        .last()
-        .filter(|message| message.role == "assistant")
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
         .and_then(|message| message.content.as_deref());
     let verifier_tokens = lifecycle_report
         .as_ref()
-        .map_or(0, |report| report.verifier_tokens);
+        .map_or(0, |report| report.verifier_tokens)
+        + review_ctx.as_ref().map_or(0, |ctx| ctx.verifier_tokens());
     let report = RunReport {
         schema: 1,
         task_id: &task_id,

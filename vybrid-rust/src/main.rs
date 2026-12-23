@@ -199,6 +199,15 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
     let mut skill_registry = SkillRegistry::discover();
     let mut conversation = Conversation::new(&build_system_prompt(&skill_registry));
     let mut prompt = ui::ChatPrompt::primary()?;
+    let lifecycle_settings = lifecycle::Settings::from_env().unwrap_or_else(|message| {
+        ui::print_error(&format!("{message}. Using the default lifecycle settings."));
+        lifecycle::Settings::default()
+    });
+    let review_ctx = std::sync::Arc::new(tools::review::ReviewContext::new(
+        config.vybrid_dir.join("evidence"),
+        config.active_model_id(),
+        &lifecycle_settings,
+    ));
     let mut tool_runtime = ToolRuntime {
         rust_lsp: Some(rust_lsp.clone()),
         memory: Some(memory_store.clone()),
@@ -207,11 +216,9 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
         task_id: None,
         role: AgentRole::Implementer,
         interactive_chat: false,
+        review: Some(review_ctx.clone()),
+        ut_managed: false,
     };
-    let lifecycle_settings = lifecycle::Settings::from_env().unwrap_or_else(|message| {
-        ui::print_error(&format!("{message}. Using the default lifecycle settings."));
-        lifecycle::Settings::default()
-    });
     let turn_options = TurnOptions {
         interactive: true,
         max_rounds: None,
@@ -335,6 +342,7 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             "/new" => {
                 conversation.clear_keeping_system();
                 prompt.clear_reasoning();
+                review_ctx.clear_directory_state();
                 println!("{}", style("Started new conversation").green());
                 continue;
             }
@@ -438,6 +446,11 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         }
 
+        let manual_review = input
+            .strip_prefix("/review")
+            .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            .map(str::trim);
+
         let ut_task = match input.strip_prefix("/ut") {
             Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => {
                 let task = rest.trim();
@@ -475,7 +488,8 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
             continue;
         };
 
-        tool_runtime.interactive_chat = ut_task.is_none();
+        tool_runtime.interactive_chat = ut_task.is_none() && manual_review.is_none();
+        tool_runtime.ut_managed = ut_task.is_some();
         let mut turn_context = TurnContext {
             config: &config,
             conversation: &mut conversation,
@@ -485,6 +499,14 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
                 store: &memory_store,
             }),
         };
+
+        if let Some(requirements) = manual_review {
+            prompt
+                .capture(ut::run_manual_review(&mut turn_context, requirements))
+                .await;
+            println!();
+            continue;
+        }
 
         if let Some(task) = ut_task {
             let run = prompt
@@ -496,19 +518,34 @@ async fn run_agent_mode(mut config: Config) -> Result<()> {
                     &lifecycle_settings,
                 ))
                 .await;
+            turn_context.tool_runtime.ut_managed = false;
             ut::print_report(&run.report);
             println!();
             continue;
         }
 
+        let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        review_ctx.begin_turn(&root, input).await;
         let turn = prompt
             .capture(run_turn(&mut turn_context, c, input, turn_options))
             .await;
         match turn.result {
-            Ok(()) if turn.edited => {
-                ut::gates_after_edits(&mut turn_context, &lifecycle_settings).await;
+            Ok(()) => {
+                let last_reply = turn_context
+                    .conversation
+                    .messages
+                    .last()
+                    .filter(|message| message.role == "assistant")
+                    .and_then(|message| message.content.clone());
+                ut::post_turn_checks(
+                    &mut turn_context,
+                    &lifecycle_settings,
+                    turn.edited,
+                    true,
+                    last_reply.as_deref(),
+                )
+                .await;
             }
-            Ok(()) => {}
             Err(e) => ui::print_error(&format!("AI error: {}", e)),
         }
 
@@ -659,6 +696,9 @@ async fn run_turn(
     )
     .with_tools(turn_tools(ctx.tool_runtime));
     let initial_model = task_client.model().to_owned();
+    if let Some(review_ctx) = ctx.tool_runtime.review.as_ref() {
+        review_ctx.set_implementer_model(&initial_model);
+    }
     let response = process_ai_response(
         &mut task_client,
         ctx.conversation,
@@ -810,6 +850,9 @@ fn sync_session_after_directory_change(
         );
     }
     tool_runtime.file_read_cache = Default::default();
+    if let Some(review_ctx) = tool_runtime.review.as_ref() {
+        review_ctx.clear_directory_state();
+    }
 }
 
 fn parse_bang_cd_command(cmd: &str) -> Option<&str> {
@@ -2249,6 +2292,10 @@ fn show_help() {
     println!(
         "  {}  - Implement, run the gates, verify independently, then accept or reject",
         style("/ut <task>").yellow()
+    );
+    println!(
+        "  {}  - Run the gates and launch a fresh verifier subagent on uncommitted changes",
+        style("/review [requirements]").yellow()
     );
     println!();
 }

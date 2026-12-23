@@ -469,3 +469,108 @@ pub(crate) async fn gates_after_edits(ctx: &mut TurnContext<'_>, settings: &Sett
         );
     }
 }
+
+/// After an ordinary turn finishes, either launch a fresh verifier subagent
+/// (when independent review is reported pending or `VYBRID_AUTO_REVIEW=always`)
+/// or run the configured interactive post-edit gates.
+pub(crate) async fn post_turn_checks(
+    ctx: &mut TurnContext<'_>,
+    settings: &Settings,
+    edited: bool,
+    interactive: bool,
+    last_assistant_reply: Option<&str>,
+) {
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mode = settings.effective_auto_review(interactive);
+    let pending_signal = last_assistant_reply.is_some_and(lifecycle::indicates_pending_review);
+    let trigger = match mode {
+        lifecycle::AutoReviewMode::Pending if pending_signal => {
+            Some(crate::tools::review::ReviewTrigger::AutoPending)
+        }
+        lifecycle::AutoReviewMode::Always if edited || pending_signal => {
+            Some(crate::tools::review::ReviewTrigger::AutoAlways)
+        }
+        _ => None,
+    };
+
+    if let (Some(trigger), Some(review_ctx)) = (trigger, ctx.tool_runtime.review.clone()) {
+        let reason = if matches!(trigger, crate::tools::review::ReviewTrigger::AutoPending) {
+            "pending independent review detected; launching fresh verifier subagent"
+        } else {
+            "launching fresh verifier subagent for edited files"
+        };
+        stage(reason);
+        match review_ctx
+            .run_subagent_review(&root, "", &ctx.tool_runtime.output_store, trigger)
+            .await
+        {
+            crate::tools::review::SubagentReviewOutcome::Reviewed(report) => {
+                print_report(&report);
+                let note = lifecycle::review_followup_note(&report);
+                ctx.conversation.add_user_message(&note);
+                if report.decision != Decision::Accept {
+                    println!(
+                        "{}",
+                        style("The independent review output was added to the conversation for your next message.").dim()
+                    );
+                }
+            }
+            crate::tools::review::SubagentReviewOutcome::NoChanges => {
+                println!(
+                    "{}",
+                    style("[lifecycle] no uncommitted changes to review.").dim()
+                );
+            }
+            crate::tools::review::SubagentReviewOutcome::AlreadyReviewed(_) => {}
+        }
+        return;
+    }
+
+    if interactive && edited {
+        if let Some(review_ctx) = ctx.tool_runtime.review.as_ref() {
+            if review_ctx.has_passed_gates_for(&root).await {
+                return;
+            }
+        }
+        gates_after_edits(ctx, settings).await;
+    }
+}
+
+/// Run `Gate::ALL` and a fresh read-only verifier subagent on demand (`/review`).
+pub(crate) async fn run_manual_review(ctx: &mut TurnContext<'_>, requirements: &str) {
+    let Some(review_ctx) = ctx.tool_runtime.review.clone() else {
+        ui::print_error("Independent review is unavailable in this session.");
+        return;
+    };
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    review_ctx.set_implementer_model(&ctx.config.active_model_id());
+    stage("running gates and fresh verifier subagent");
+    match review_ctx
+        .run_subagent_review(
+            &root,
+            requirements,
+            &ctx.tool_runtime.output_store,
+            crate::tools::review::ReviewTrigger::Manual,
+        )
+        .await
+    {
+        crate::tools::review::SubagentReviewOutcome::Reviewed(report) => {
+            print_report(&report);
+            let note = lifecycle::review_followup_note(&report);
+            ctx.conversation.add_user_message(&note);
+            if report.decision != Decision::Accept {
+                println!(
+                    "{}",
+                    style("The independent review output was added to the conversation for your next message.").dim()
+                );
+            }
+        }
+        crate::tools::review::SubagentReviewOutcome::NoChanges => {
+            println!(
+                "{}",
+                style("No uncommitted changes to review (working tree matches HEAD).").dim()
+            );
+        }
+        crate::tools::review::SubagentReviewOutcome::AlreadyReviewed(_) => {}
+    }
+}

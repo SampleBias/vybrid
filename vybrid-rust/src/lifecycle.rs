@@ -103,6 +103,28 @@ impl Gate {
     }
 }
 
+/// Policy for launching a fresh verifier subagent after a non-`/ut` turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoReviewMode {
+    /// Launch a fresh verifier when the reply reports independent review is pending.
+    Pending,
+    /// Launch a fresh verifier after every turn that edited files and passed gates.
+    Always,
+    /// Never launch a verifier automatically after ordinary turns.
+    Off,
+}
+
+impl AutoReviewMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "always" => Some(Self::Always),
+            "off" | "none" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// Lifecycle settings read from the environment after `.env` files are loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -115,6 +137,9 @@ pub struct Settings {
     pub max_repairs: u32,
     /// `VYBRID_VERIFIER_TIMEOUT_SECS`: how long one verifier process may run.
     pub verifier_timeout: Duration,
+    /// `VYBRID_AUTO_REVIEW`: `pending`, `always`, or `off`. When unset,
+    /// interactive chat uses `Pending` and plain headless runs use `Off`.
+    pub auto_review: Option<AutoReviewMode>,
 }
 
 impl Default for Settings {
@@ -124,11 +149,20 @@ impl Default for Settings {
             verifier_model: None,
             max_repairs: 2,
             verifier_timeout: Duration::from_secs(900),
+            auto_review: None,
         }
     }
 }
 
 impl Settings {
+    pub fn effective_auto_review(&self, interactive: bool) -> AutoReviewMode {
+        self.auto_review.unwrap_or(if interactive {
+            AutoReviewMode::Pending
+        } else {
+            AutoReviewMode::Off
+        })
+    }
+
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         Self::parse(
@@ -136,6 +170,7 @@ impl Settings {
             var("VYBRID_VERIFIER_MODEL").as_deref(),
             var("VYBRID_UT_MAX_REPAIRS").as_deref(),
             var("VYBRID_VERIFIER_TIMEOUT_SECS").as_deref(),
+            var("VYBRID_AUTO_REVIEW").as_deref(),
         )
     }
 
@@ -144,6 +179,7 @@ impl Settings {
         verifier_model: Option<&str>,
         max_repairs: Option<&str>,
         verifier_timeout: Option<&str>,
+        auto_review: Option<&str>,
     ) -> Result<Self, String> {
         let mut settings = Self::default();
         if let Some(value) = gates.map(str::trim).filter(|value| !value.is_empty()) {
@@ -184,6 +220,11 @@ impl Settings {
                 format!(
                     "VYBRID_VERIFIER_TIMEOUT_SECS: expected a positive whole number, got `{value}`"
                 )
+            })?);
+        }
+        if let Some(value) = auto_review.map(str::trim).filter(|value| !value.is_empty()) {
+            settings.auto_review = Some(AutoReviewMode::parse(value).ok_or_else(|| {
+                format!("VYBRID_AUTO_REVIEW: expected pending, always or off, got `{value}`")
             })?);
         }
         Ok(settings)
@@ -799,6 +840,90 @@ impl Snapshot {
             .map(|path| self.top.join(path))
             .collect())
     }
+    /// Whether this snapshot represents an empty tree with no nested repos.
+    pub fn is_empty(&self) -> bool {
+        self.tree == EMPTY_TREE && self.nested.is_empty()
+    }
+}
+
+async fn snapshot_id(root: &Path, tree: &str, nested: &[(String, Snapshot)]) -> Result<String> {
+    if nested.is_empty() {
+        return Ok(tree.to_owned());
+    }
+    // A blob ID over the listing gives one ID without a hashing dependency.
+    let listing: String = std::iter::once(format!("{tree}\n"))
+        .chain(
+            nested
+                .iter()
+                .map(|(path, inner)| format!("{}\t{path}\n", inner.id)),
+        )
+        .collect();
+    let scratch = std::env::temp_dir().join(format!("vybrid-tree-id-{}", uuid::Uuid::new_v4()));
+    tokio::fs::write(&scratch, listing).await?;
+    let scratch_path = scratch.to_string_lossy();
+    let id = git(
+        root,
+        &["hash-object", "--no-filters", "--", &scratch_path],
+        None,
+    )
+    .await;
+    let _ = tokio::fs::remove_file(&scratch).await;
+    Ok(id?.trim().to_owned())
+}
+
+/// Snapshot of `HEAD` (and any nested repositories checked out under it).
+/// Used as the diff baseline when reviewing already-dirty working-tree edits.
+pub async fn head_snapshot(root: &Path) -> Result<Snapshot> {
+    let top = PathBuf::from(
+        git(root, &["rev-parse", "--show-toplevel"], None)
+            .await
+            .context("not a git work tree")?
+            .trim(),
+    );
+    let tree = git(&top, &["rev-parse", "--verify", "HEAD^{tree}"], None)
+        .await
+        .context("HEAD has no commit tree")?
+        .trim()
+        .to_owned();
+    let entries = git(&top, &["ls-tree", "-r", "-z", &tree], None).await?;
+    let mut nested = Vec::new();
+    for entry in entries.split('\0') {
+        if !entry.starts_with("160000 ") {
+            continue;
+        }
+        let Some((_, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let directory = top.join(path);
+        if directory.join(".git").exists() {
+            if let Ok(inner) = Box::pin(head_snapshot(&directory)).await {
+                nested.push((path.to_owned(), inner));
+            }
+        }
+    }
+    let id = snapshot_id(&top, &tree, &nested).await?;
+    Ok(Snapshot {
+        id,
+        top,
+        tree,
+        nested,
+    })
+}
+
+/// Empty-tree snapshot for a Git repository with no commits yet.
+pub async fn empty_snapshot(root: &Path) -> Result<Snapshot> {
+    let top = PathBuf::from(
+        git(root, &["rev-parse", "--show-toplevel"], None)
+            .await
+            .context("not a git work tree")?
+            .trim(),
+    );
+    Ok(Snapshot {
+        id: EMPTY_TREE.to_owned(),
+        top,
+        tree: EMPTY_TREE.to_owned(),
+        nested: Vec::new(),
+    })
 }
 
 /// Snapshot the working tree: every tracked and untracked file in the
@@ -823,28 +948,7 @@ pub async fn snapshot(root: &Path) -> Result<Snapshot> {
     let trees = snapshot_trees(root, &top, &index, &scratch).await;
     let _ = tokio::fs::remove_file(&scratch).await;
     let (tree, nested) = trees?;
-    let id = if nested.is_empty() {
-        tree.clone()
-    } else {
-        // A blob ID over the listing gives one ID without a hashing dependency.
-        let listing: String = std::iter::once(format!("{tree}\n"))
-            .chain(
-                nested
-                    .iter()
-                    .map(|(path, inner)| format!("{}\t{path}\n", inner.id)),
-            )
-            .collect();
-        tokio::fs::write(&scratch, listing).await?;
-        let scratch_path = scratch.to_string_lossy();
-        let id = git(
-            root,
-            &["hash-object", "--no-filters", "--", &scratch_path],
-            None,
-        )
-        .await;
-        let _ = tokio::fs::remove_file(&scratch).await;
-        id?.trim().to_owned()
-    };
+    let id = snapshot_id(root, &tree, &nested).await?;
     Ok(Snapshot {
         id,
         top,
@@ -1231,6 +1335,179 @@ pub fn gate_failure_note(gates: &[GateResult]) -> Option<String> {
         note.push_str(&format!("\n`{}`:\n{}\n", gate.command, gate.detail));
     }
     Some(note)
+}
+
+/// Strip markdown fenced code blocks so code samples cannot trigger prose checks.
+fn prose_outside_code_fences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn normalize_clause(clause: &str) -> String {
+    let mut out = String::with_capacity(clause.len());
+    let mut prev_space = true;
+    for ch in clause.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn has_phrase(normalized: &str, phrase: &str) -> bool {
+    let bytes = normalized.as_bytes();
+    let needle = phrase.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = normalized[start..].find(phrase) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || bytes[abs - 1] == b' ';
+        let end = abs + needle.len();
+        let right_ok = end == bytes.len() || bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Whether an assistant reply states that an independent or VERS review is
+/// still pending or could not be started.
+pub fn indicates_pending_review(text: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "no longer pending",
+        "not pending",
+        "nothing is pending",
+        "nothing pending",
+        "no pending",
+        "zero pending",
+        "none pending",
+        "no review is pending",
+        "no review pending",
+        "no verification is pending",
+        "no verification pending",
+    ];
+    const PENDING_MARKERS: &[&str] = &[
+        "pending",
+        "awaiting",
+        "outstanding",
+        "unverified",
+        "remains blocked",
+        "stays blocked",
+        "left blocked",
+        "is blocked",
+        "still blocked",
+        "not run",
+        "not performed",
+        "not completed",
+        "not yet",
+        "not started",
+        "was not started",
+        "cannot be started",
+        "could not be started",
+        "unable to start",
+        "unavailable",
+        "still needed",
+        "still required",
+    ];
+
+    let prose = prose_outside_code_fences(text);
+    for clause in prose.split(['\n', '.', ';', '!', '?']) {
+        let norm = normalize_clause(clause);
+        if norm.is_empty() {
+            continue;
+        }
+        if NEGATIONS.iter().any(|neg| has_phrase(&norm, neg)) {
+            continue;
+        }
+        let has_subject = has_phrase(&norm, "independent review")
+            || has_phrase(&norm, "independent verification")
+            || has_phrase(&norm, "independent verifier")
+            || has_phrase(&norm, "vers review")
+            || has_phrase(&norm, "vers verification")
+            || has_phrase(&norm, "vers verifier")
+            || has_phrase(&norm, "vers independent")
+            || (has_phrase(&norm, "vers")
+                && (has_phrase(&norm, "review")
+                    || has_phrase(&norm, "verification")
+                    || has_phrase(&norm, "verifier")));
+        if has_subject
+            && PENDING_MARKERS
+                .iter()
+                .any(|marker| has_phrase(&norm, marker))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Conversation note injected after an automatic or `/review` subagent finishes,
+/// keeping follow-up turns grounded in the actual verdict and evidence.
+pub fn review_followup_note(report: &LifecycleReport) -> String {
+    let score = report
+        .score
+        .map_or("not scored".to_owned(), |value| format!("score {value}"));
+    let mut note = format!(
+        "[Vybrid independent review] Decision: {} ({score}). Gates: {}.\n",
+        report.decision.as_str(),
+        gate_line(&report.gates)
+    );
+    if let Some(record) = &report.review {
+        note.push_str(&format!(
+            "Verifier: {} ({}, {}, {} tokens).\n",
+            record.review.verdict.as_str(),
+            record.model,
+            record.independence,
+            record.tokens
+        ));
+        for finding in &record.review.findings {
+            note.push_str(&format!(
+                "- {} ({}) at {}: {}\n",
+                finding.severity.as_str(),
+                finding.category.as_str(),
+                finding.location,
+                finding.summary
+            ));
+        }
+        if !record.review.summary.is_empty() {
+            note.push_str(&format!("Summary: {}\n", record.review.summary));
+        }
+    }
+    for reason in &report.reasons {
+        note.push_str(&format!("- {reason}\n"));
+    }
+    for gate in report
+        .gates
+        .iter()
+        .filter(|gate| gate.status == GateStatus::Fail)
+    {
+        note.push_str(&format!("\n`{}`:\n{}\n", gate.command, gate.detail));
+    }
+    note.push_str(&format!("Evidence: {}", report.evidence.display()));
+    note
 }
 
 pub struct VerifierJob<'a> {
@@ -1697,35 +1974,120 @@ mod tests {
     #[test]
     fn settings_parse_gates_models_and_repairs() {
         assert_eq!(
-            Settings::parse(None, None, None, None),
+            Settings::parse(None, None, None, None, None),
             Ok(Settings::default())
         );
         assert_eq!(
-            Settings::parse(Some(" "), Some(" "), Some(" "), Some(" ")),
+            Settings::parse(Some(" "), Some(" "), Some(" "), Some(" "), Some(" ")),
             Ok(Settings::default())
+        );
+        assert_eq!(
+            Settings::default().effective_auto_review(true),
+            AutoReviewMode::Pending
+        );
+        assert_eq!(
+            Settings::default().effective_auto_review(false),
+            AutoReviewMode::Off
         );
         let custom = Settings::parse(
             Some("Test, fmt"),
             Some(" other/model "),
             Some("0"),
             Some("30"),
+            Some("always"),
         )
         .unwrap();
         assert_eq!(custom.post_edit_gates, [Gate::Fmt, Gate::Test]);
         assert_eq!(custom.verifier_model.as_deref(), Some("other/model"));
         assert_eq!(custom.max_repairs, 0);
         assert_eq!(custom.verifier_timeout, Duration::from_secs(30));
-        assert!(Settings::parse(Some("off"), None, None, None)
+        assert_eq!(custom.auto_review, Some(AutoReviewMode::Always));
+        assert_eq!(custom.effective_auto_review(false), AutoReviewMode::Always);
+        assert_eq!(
+            Settings::parse(None, None, None, None, Some("off"))
+                .unwrap()
+                .effective_auto_review(true),
+            AutoReviewMode::Off
+        );
+        assert!(Settings::parse(None, None, None, None, Some("maybe"))
+            .unwrap_err()
+            .contains("VYBRID_AUTO_REVIEW"));
+        assert!(Settings::parse(Some("off"), None, None, None, None)
             .unwrap()
             .post_edit_gates
             .is_empty());
-        assert!(Settings::parse(Some("fmt,lint"), None, None, None)
+        assert!(Settings::parse(Some("fmt,lint"), None, None, None, None)
             .unwrap_err()
             .contains("lint"));
-        assert!(Settings::parse(None, None, Some("-1"), None).is_err());
+        assert!(Settings::parse(None, None, Some("-1"), None, None).is_err());
         for timeout in ["0", "-5", "soon"] {
-            assert!(Settings::parse(None, None, None, Some(timeout)).is_err());
+            assert!(Settings::parse(None, None, None, Some(timeout), None).is_err());
         }
+    }
+
+    #[test]
+    fn pending_review_classifier_matches_pending_notices_without_false_positives() {
+        for pending in [
+            "Changes complete. VERS independent review is pending.",
+            "Independent review remains pending.",
+            "Independent verification remains pending; do not claim a VERS verdict.",
+            "- **VERS review**: pending",
+            "Pending independent review (no separate subagent available).",
+            "Awaiting independent VERS verification.",
+            "Independent review could not be started on this host.",
+            "Self-review only; VERS independent review remains blocked.",
+            "VERS verification: not performed.",
+        ] {
+            assert!(indicates_pending_review(pending), "should match: {pending}");
+        }
+
+        for not_pending in [
+            "Fixed the bug in src/lib.rs and cargo test passed.",
+            "Independent review completed: VERDICT: PASS (score 100).",
+            "VERS independent review is no longer pending.",
+            "Nothing is pending review; VERS review passed.",
+            "Added a pending_review boolean field to Order.",
+            "The verifier is spending tokens on reading files.",
+            "```rust\n// VERS independent review is pending\nlet x = 1;\n```\nAll tests passed.",
+        ] {
+            assert!(
+                !indicates_pending_review(not_pending),
+                "should not match: {not_pending}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn head_snapshot_tracks_committed_tree_separate_from_dirty_edits() {
+        let root = std::env::temp_dir().join(format!("vybrid-head-snap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"], None).await.unwrap();
+        git(&root, &["config", "user.email", "t@example.com"], None)
+            .await
+            .unwrap();
+        git(&root, &["config", "user.name", "Test"], None)
+            .await
+            .unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        assert!(head_snapshot(&root).await.is_err());
+        let empty = empty_snapshot(&root).await.unwrap();
+        assert!(empty.is_empty());
+
+        git(&root, &["add", "lib.rs"], None).await.unwrap();
+        git(&root, &["commit", "-q", "-m", "init"], None)
+            .await
+            .unwrap();
+        let head = head_snapshot(&root).await.unwrap();
+        let clean = snapshot(&root).await.unwrap();
+        assert_eq!(head, clean);
+
+        std::fs::write(root.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let dirty = snapshot(&root).await.unwrap();
+        assert_ne!(head, dirty);
+        let patch = diff(&head, &dirty).await.unwrap();
+        assert!(patch.contains("-pub fn v() -> u32 { 1 }"));
+        assert!(patch.contains("+pub fn v() -> u32 { 2 }"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

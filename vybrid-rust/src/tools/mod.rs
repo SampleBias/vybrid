@@ -6,6 +6,7 @@ pub mod grep;
 pub mod memory;
 pub mod output;
 pub mod project;
+pub mod review;
 pub mod rust;
 pub mod search;
 pub mod shell;

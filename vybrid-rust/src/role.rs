@@ -218,6 +218,7 @@ mod tests {
             "execute_bash_command",
             "generate_project_index",
             "mark_todo_complete",
+            "run_independent_review",
         ] {
             assert!(!names.contains(&mutator), "{mutator}");
             assert!(AgentRole::Verifier.check_call(mutator, "{}").is_err());
