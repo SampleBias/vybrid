@@ -46,6 +46,18 @@ fn stream_api_error_user_message(body: &Value) -> String {
         .and_then(|m| m.as_str())
         .unwrap_or("Unknown API error");
     let msg = simplify_tool_validation_message(raw_msg);
+    if let Some(status) = err
+        .get("code")
+        .and_then(|c| {
+            c.as_u64()
+                .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+        })
+        .and_then(|c| u16::try_from(c).ok())
+        .filter(|&c| (400..=599).contains(&c))
+        .and_then(|c| reqwest::StatusCode::from_u16(c).ok())
+    {
+        return format!("API error ({status}): {msg}");
+    }
     let code = err.get("code").and_then(|c| c.as_str());
     if code == Some("context_length_exceeded") {
         return format!("context_length_exceeded: {msg}");
@@ -403,6 +415,7 @@ impl GroqClient {
     pub fn new(api_key: String, base_url: String, model: String, tuning: RequestTuning) -> Self {
         Self {
             client: Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(30))
                 .timeout(std::time::Duration::from_secs(300))
                 .build()
                 .expect("Failed to create HTTP client"),
@@ -979,6 +992,13 @@ fn parse_reset_duration(s: &str) -> Option<Duration> {
 
 fn enrich_api_error_body(status: u16, body: &str, retry_after_header: Option<f64>) -> String {
     if status != 429 {
+        if matches!(status, 408 | 500 | 502 | 503 | 504 | 529)
+            && !body.contains("Please try again in")
+        {
+            if let Some(secs) = retry_after_header {
+                return format!("{body} Please try again in {secs}s.");
+            }
+        }
         return body.to_string();
     }
     // Make sure a machine-readable retry hint is always present: the agent loop
@@ -1063,6 +1083,27 @@ mod tests {
         let enriched = enrich_api_error_body(429, body, Some(12.0));
 
         assert!(enriched.contains("Please try again in 12s."));
+        assert!(enrich_api_error_body(503, "busy", Some(3.0)).contains("Please try again in 3s."));
+        assert_eq!(enrich_api_error_body(400, "bad", Some(3.0)), "bad");
+    }
+
+    #[test]
+    fn stream_api_error_preserves_numeric_http_status_codes() {
+        let transient = serde_json::json!({"error": {"code": 502, "message": "upstream reset"}});
+        assert_eq!(
+            stream_api_error_user_message(&transient),
+            "API error (502 Bad Gateway): upstream reset"
+        );
+        let client = serde_json::json!({"error": {"code": 400, "message": "invalid param"}});
+        assert_eq!(
+            stream_api_error_user_message(&client),
+            "API error (400 Bad Request): invalid param"
+        );
+        let context = serde_json::json!({"error": {"code": "context_length_exceeded", "message": "too long"}});
+        assert_eq!(
+            stream_api_error_user_message(&context),
+            "context_length_exceeded: too long"
+        );
     }
 
     #[test]

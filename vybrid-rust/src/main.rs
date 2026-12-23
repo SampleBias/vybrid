@@ -1126,6 +1126,43 @@ fn is_rate_limit_error(e: &anyhow::Error) -> bool {
         || s.contains("Rate limit reached")
 }
 
+fn api_error_status_code(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("API error (")?;
+    let digits = rest.get(..3)?;
+    let boundary = rest.as_bytes().get(3).copied();
+    if !matches!(boundary, Some(b' ' | b')')) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn is_transient_provider_error(e: &anyhow::Error) -> bool {
+    let message = e.to_string();
+    if let Some(status) = api_error_status_code(&message) {
+        return matches!(status, 408 | 500 | 502 | 503 | 504 | 529);
+    }
+    if message.starts_with("Stream error:") {
+        return true;
+    }
+    e.chain().any(|cause| {
+        cause.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+            !err.is_builder()
+                && (err.is_connect() || err.is_timeout() || err.is_request() || err.is_body())
+        })
+    })
+}
+
+fn transient_retry_delay(e: &anyhow::Error, retry_number: u32) -> std::time::Duration {
+    if let Some(seconds) = parse_retry_after_seconds(&e.to_string()).filter(|s| s.is_finite()) {
+        let seconds = seconds.ceil().clamp(1.0, 30.0);
+        return std::time::Duration::from_secs(seconds as u64);
+    }
+    // Short exponential backoff (1s, 2s, 4s, capped at 8s) so transient resets
+    // recover quickly without stalling interactive or headless runs.
+    let seconds = 1u64 << retry_number.saturating_sub(1).min(3);
+    std::time::Duration::from_secs(seconds)
+}
+
 fn is_preflight_route_error(e: &anyhow::Error) -> bool {
     e.to_string().contains("preflight_route_required")
 }
@@ -1266,11 +1303,13 @@ async fn process_ai_response(
     /// If the API rejects a tool call, retry with a corrective user note. Some providers stream
     /// reasoning before reporting malformed tool JSON, so retry after thinking but before content.
     const MAX_STREAM_ATTEMPTS: u32 = 5;
+    const MAX_TRANSIENT_RETRIES: u32 = 3;
 
     let mut content_started: bool;
     let mut final_content = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut rate_limit_note_added = false;
+    let mut transient_retries: u32 = 0;
     // Only shrink the request after a genuine context-length rejection. Shrinking on
     // every retry used to rewrite the message prefix, invalidating Groq's prompt
     // cache exactly when rate limits made cached (free) tokens most valuable.
@@ -1442,6 +1481,25 @@ async fn process_ai_response(
                     );
                     continue 'stream;
                 }
+                if attempt < MAX_STREAM_ATTEMPTS
+                    && transient_retries < MAX_TRANSIENT_RETRIES
+                    && is_transient_provider_error(&e)
+                {
+                    transient_retries += 1;
+                    let delay = transient_retry_delay(&e, transient_retries);
+                    println!(
+                        "{}",
+                        style(format!(
+                            "Transient provider error — retrying in {}s ({transient_retries}/{MAX_TRANSIENT_RETRIES})...",
+                            delay.as_secs()
+                        ))
+                        .yellow()
+                    );
+                    let mut wait_spinner = ui::SpinnerGuard::status("retrying");
+                    tokio::time::sleep(delay).await;
+                    wait_spinner.finish().await;
+                    continue 'stream;
+                }
                 return Err(e);
             }
         };
@@ -1587,6 +1645,25 @@ async fn process_ai_response(
                             continue 'stream;
                         }
                         let mut wait_spinner = ui::SpinnerGuard::status("rate limit");
+                        tokio::time::sleep(delay).await;
+                        wait_spinner.finish().await;
+                        continue 'stream;
+                    }
+                    if attempt < MAX_STREAM_ATTEMPTS
+                        && transient_retries < MAX_TRANSIENT_RETRIES
+                        && is_transient_provider_error(&e)
+                    {
+                        transient_retries += 1;
+                        let delay = transient_retry_delay(&e, transient_retries);
+                        println!(
+                            "{}",
+                            style(format!(
+                                "Transient provider error mid-stream — retrying in {}s ({transient_retries}/{MAX_TRANSIENT_RETRIES})...",
+                                delay.as_secs()
+                            ))
+                            .yellow()
+                        );
+                        let mut wait_spinner = ui::SpinnerGuard::status("retrying");
                         tokio::time::sleep(delay).await;
                         wait_spinner.finish().await;
                         continue 'stream;
@@ -2817,6 +2894,247 @@ mod retry_tests {
         let err = anyhow::anyhow!("Stream ended before the provider sent data: [DONE]");
 
         assert!(should_retry_tool_generation_error(&err, true));
+        assert!(!is_transient_provider_error(&err));
+    }
+
+    #[test]
+    fn transient_provider_errors_match_retryable_statuses_and_reject_client_errors() {
+        for retryable in [
+            "API error (408 Request Timeout): timed out",
+            "API error (500 Internal Server Error): boom",
+            "API error (502 Bad Gateway): Connection reset by peer",
+            "API error (503 Service Unavailable): overloaded",
+            "API error (504 Gateway Timeout): upstream timed out",
+            "API error (529 <unknown status code>): overloaded",
+            "API error (503): overloaded",
+            "Stream error: connection reset by peer",
+        ] {
+            assert!(
+                is_transient_provider_error(&anyhow::anyhow!("{retryable}")),
+                "expected retryable: {retryable}"
+            );
+        }
+
+        for non_retryable in [
+            "API error (400 Bad Request): upstream 502 mentioned in text",
+            "API error (401 Unauthorized): invalid API key",
+            "API error (403 Forbidden): denied",
+            "API error (404 Not Found): missing",
+            "API error (422 Unprocessable Entity): invalid schema",
+            "API error (429 Too Many Requests): rate limit",
+            "API error (5000): malformed code",
+            "Failed to serialize chat request",
+        ] {
+            assert!(
+                !is_transient_provider_error(&anyhow::anyhow!("{non_retryable}")),
+                "expected non-retryable: {non_retryable}"
+            );
+        }
+
+        let plain = anyhow::anyhow!("API error (502 Bad Gateway): reset");
+        assert_eq!(
+            transient_retry_delay(&plain, 1),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            transient_retry_delay(&plain, 2),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            transient_retry_delay(&plain, 3),
+            std::time::Duration::from_secs(4)
+        );
+        assert_eq!(
+            transient_retry_delay(&plain, 4),
+            std::time::Duration::from_secs(8)
+        );
+        let hinted =
+            anyhow::anyhow!("API error (503 Service Unavailable): busy Please try again in 2.2s.");
+        assert_eq!(
+            transient_retry_delay(&hinted, 1),
+            std::time::Duration::from_secs(3)
+        );
+        let huge_hint =
+            anyhow::anyhow!("API error (503 Service Unavailable): busy Please try again in 120s.");
+        assert_eq!(
+            transient_retry_delay(&huge_hint, 1),
+            std::time::Duration::from_secs(30)
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_5xx_and_stream_errors_retry_without_mutating_conversation() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut payloads = Vec::new();
+            for (status, body) in [
+                (
+                    "502 Bad Gateway",
+                    r#"{"error":{"message":"proxy error: Connection reset by peer"}}"#.to_owned(),
+                ),
+                (
+                    "200 OK",
+                    "data: {\"error\":{\"code\":503,\"message\":\"Provider temporarily overloaded\"}}\n\n"
+                        .to_owned(),
+                ),
+                (
+                    "200 OK",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        .to_owned(),
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length: Option<usize> = None;
+                loop {
+                    let mut line = String::new();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            length = Some(value.trim().parse().unwrap());
+                        }
+                    }
+                }
+                let mut request = vec![0; length.unwrap()];
+                socket.read_exact(&mut request).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                payloads.push(json["messages"].clone());
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+            payloads
+        });
+
+        let root = std::env::temp_dir().join(format!("vybrid-5xx-retry-{}", uuid::Uuid::new_v4()));
+        let rt = ToolRuntime {
+            output_store: tools::output::ToolOutputStore::new(&root),
+            ..Default::default()
+        };
+        let mut config = Config::load_in(root.clone(), false).unwrap();
+        config.max_tool_rounds = 4;
+        let mut turn = TurnState::new(&config);
+        let mut route = RouteState::new(false, String::new(), String::new(), String::new(), false);
+        let mut c = Conversation::new("system");
+        c.add_task_message("Check status.");
+        let mut client = GroqClient::new(
+            "test".into(),
+            format!("http://{addr}/v1"),
+            "test".into(),
+            Default::default(),
+        );
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            process_ai_response(&mut client, &mut c, &rt, 0, &config, &mut route, &mut turn),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let payloads = server.await.unwrap();
+        assert_eq!(payloads.len(), 3);
+        assert_eq!(payloads[0], payloads[1]);
+        assert_eq!(payloads[1], payloads[2]);
+        assert_eq!(
+            c.messages.last().and_then(|m| m.content.as_deref()),
+            Some("Recovered")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn client_4xx_errors_fail_without_retry_and_persistent_502_stops_at_limit() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn run_against(
+            status: &'static str,
+            extra_headers: &'static str,
+        ) -> (Result<()>, usize) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let server_count = Arc::clone(&count);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    server_count.fetch_add(1, Ordering::SeqCst);
+                    let mut socket = BufReader::new(socket);
+                    let mut length: Option<usize> = None;
+                    loop {
+                        let mut line = String::new();
+                        if socket.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((key, value)) = line.split_once(':') {
+                            if key.eq_ignore_ascii_case("content-length") {
+                                length = value.trim().parse().ok();
+                            }
+                        }
+                    }
+                    if let Some(len) = length {
+                        let mut request = vec![0; len];
+                        let _ = socket.read_exact(&mut request).await;
+                    }
+                    let body = r#"{"error":{"message":"failed"}}"#;
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.get_mut().write_all(reply.as_bytes()).await;
+                }
+            });
+
+            let root =
+                std::env::temp_dir().join(format!("vybrid-err-limit-{}", uuid::Uuid::new_v4()));
+            let rt = ToolRuntime {
+                output_store: tools::output::ToolOutputStore::new(&root),
+                ..Default::default()
+            };
+            let config = Config::load_in(root.clone(), false).unwrap();
+            let mut turn = TurnState::new(&config);
+            let mut route =
+                RouteState::new(false, String::new(), String::new(), String::new(), false);
+            let mut c = Conversation::new("system");
+            c.add_task_message("Check status.");
+            let mut client = GroqClient::new(
+                "test".into(),
+                format!("http://{addr}/v1"),
+                "test".into(),
+                Default::default(),
+            );
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                process_ai_response(&mut client, &mut c, &rt, 0, &config, &mut route, &mut turn),
+            )
+            .await
+            .unwrap();
+            server.abort();
+            let _ = std::fs::remove_dir_all(&root);
+            (outcome, count.load(Ordering::SeqCst))
+        }
+
+        let (auth_err, auth_hits) = run_against("401 Unauthorized", "").await;
+        assert!(auth_err.unwrap_err().to_string().contains("401"));
+        assert_eq!(auth_hits, 1);
+
+        let (gateway_err, gateway_hits) =
+            run_against("502 Bad Gateway", "Retry-After: 0\r\n").await;
+        assert!(gateway_err.unwrap_err().to_string().contains("502"));
+        assert_eq!(gateway_hits, 4);
     }
 
     #[test]
