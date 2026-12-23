@@ -604,10 +604,14 @@ async fn run_turn(
     let task_metrics = metrics::TaskMetrics::for_turn(ctx.tool_runtime.interactive_chat);
     if let Some(project) = ctx.project {
         let mut context = inject_project_context("", project.docs, project.store);
-        if ctx.tool_runtime.interactive_chat {
-            context.push_str("\n\n");
-            context.push_str(interactive_batch_hint());
+        if !ctx.tool_runtime.interactive_chat && !project_index::index_path().exists() {
+            if let Some(map) = project_index::compact_project_map() {
+                context.push_str("\n\n---\n\n");
+                context.push_str(&map);
+            }
         }
+        context.push_str("\n\n");
+        context.push_str(interactive_batch_hint());
         if ctx.conversation.set_context_snapshot(
             "project",
             &format!("[Vybrid project context snapshot]\n{context}"),
@@ -2074,10 +2078,11 @@ fn record_latest_memory_message(memory_store: &MemoryStore, conversation: &Conve
     }
 }
 
-/// Ordinary chat may batch reads. Cargo check and test stay ordered: one `run_cargo`
-/// call keeps the whole round serial, and two cargo jobs must not share `target/`.
+/// Both interactive and headless turns may batch independent reads, searches,
+/// and disjoint edits. Cargo jobs stay ordered: one `run_cargo` call keeps the
+/// whole round serial, and two cargo jobs must not share `target/`.
 fn interactive_batch_hint() -> &'static str {
-    "Batch independent reads and searches in one reply. Wait for results before dependent actions."
+    "Batch independent reads and searches in one reply (use read_multiple_files for several files, or parallel read_file/enhanced_grep calls). Batch independent edits to separate files together when ready. Wait for results before dependent actions."
 }
 
 /// Inject project documentation and the compact memory index into a user message.

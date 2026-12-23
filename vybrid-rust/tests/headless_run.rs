@@ -1705,6 +1705,68 @@ fn headless_run_gets_a_live_index_without_writing_one() {
 }
 
 #[test]
+fn headless_run_preinjects_compact_project_map_and_batch_hint() {
+    let sandbox = Sandbox::with_crate(false);
+    #[cfg(unix)]
+    {
+        std::fs::write(sandbox.home.join("external.rs"), "").unwrap();
+        std::os::unix::fs::symlink(&sandbox.home, sandbox.project.join("linked")).unwrap();
+    }
+    let provider = Provider::start(vec![Reply::Text("Done.")], vec![]);
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "Inspect the crate."]));
+
+    assert!(output.status.success());
+    assert!(!sandbox.project.join("index.md").exists());
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 1);
+    let user = user_text(&requests[0]);
+    assert!(user.contains("PROJECT FILES"), "{user}");
+    assert!(
+        user.contains("Cargo.toml") && user.contains("src/lib.rs"),
+        "{user}"
+    );
+    assert!(!user.contains("external.rs"), "{user}");
+    assert!(
+        user.contains("Batch independent reads and searches"),
+        "{user}"
+    );
+}
+
+#[test]
+fn headless_run_skips_compact_map_when_custom_index_exists_or_no_project_marker() {
+    let sandbox_with_index = Sandbox::with_crate(false);
+    std::fs::write(
+        sandbox_with_index.project.join("index.md"),
+        "# Custom Index\n",
+    )
+    .unwrap();
+    let provider = Provider::start(vec![Reply::Text("Done.")], vec![]);
+    let output = run(sandbox_with_index
+        .command(Some(&provider))
+        .args(["run", "Inspect the crate."]));
+    assert!(output.status.success());
+    let user = user_text(&provider.requests(Agent::Implementer)[0]);
+    assert!(user.contains("PROJECT INDEX: `index.md` exists"), "{user}");
+    assert!(!user.contains("PROJECT FILES (root-relative"), "{user}");
+
+    let scratch = Sandbox::new();
+    std::fs::write(scratch.project.join("loose.rs"), "pub fn x() {}\n").unwrap();
+    let provider = Provider::start(vec![Reply::Text("Done.")], vec![]);
+    let output = run(scratch
+        .command(Some(&provider))
+        .args(["run", "Inspect loose file."]));
+    assert!(output.status.success());
+    let user = user_text(&provider.requests(Agent::Implementer)[0]);
+    assert!(!user.contains("PROJECT FILES (root-relative"), "{user}");
+    assert!(
+        user.contains("Batch independent reads and searches"),
+        "{user}"
+    );
+}
+
+#[test]
 fn interactive_prompt_preserves_skill_metadata_without_loading_the_body() {
     let sandbox = Sandbox::new();
     let dir = sandbox.home.join(".vybrid/skills/example");

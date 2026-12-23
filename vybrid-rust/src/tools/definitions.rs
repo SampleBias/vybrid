@@ -90,7 +90,7 @@ fn build_all_tools() -> Vec<Tool> {
             tool_type: "function".to_string(),
             function: FunctionDef {
                 name: "read_file".to_string(),
-                description: "Read a file or range. Lines start at 1. A file larger than the page, with no start_line, line_count, or symbol, returns an outline. symbol matches a top-level Rust item name exactly. Continue with start_byte=next_byte (overrides start_line).".to_string(),
+                description: "Read a file or range. Lines start at 1. A file larger than the page, with no start_line, line_count, or symbol, returns an outline. symbol matches a top-level Rust item name exactly. Continue with start_byte=next_byte (overrides start_line). For 2+ files, prefer read_multiple_files or parallel read_file calls.".to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -109,7 +109,7 @@ fn build_all_tools() -> Vec<Tool> {
             tool_type: "function".to_string(),
             function: FunctionDef {
                 name: "read_multiple_files".to_string(),
-                description: "Read several files together. Continue partial files with read_file.".to_string(),
+                description: "Read several files in one turn (preferred over sequential read_file calls). Continue partial files with read_file.".to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {"file_paths": {"type": "array", "items": {"type": "string"}}},

@@ -9,6 +9,8 @@ const INDEX_FILE_NAME: &str = "index.md";
 const GENERATED_MARKER: &str = "<!-- vybrid-generated-index -->";
 const DEFAULT_MAX_CHARS: usize = 12_000;
 const MAX_FILES: usize = 300;
+const COMPACT_MAP_MAX_FILES: usize = 60;
+const COMPACT_MAP_MAX_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone)]
 struct IndexEntry {
@@ -22,6 +24,55 @@ pub fn index_path() -> PathBuf {
 
 pub fn read_project_index() -> Result<String> {
     read_index(false)
+}
+
+/// Deterministic, timestamp-free file map for headless turns so the model can
+/// start reading files on turn 1 without spending a round on `read_project_index`.
+pub fn compact_project_map() -> Option<String> {
+    compact_project_map_for_root(&ProjectContext::discover())
+}
+
+fn compact_project_map_for_root(ctx: &ProjectContext) -> Option<String> {
+    if !ctx.root().join(".git").exists() && !ctx.root().join("Cargo.toml").is_file() {
+        return None;
+    }
+    let mut entries = Vec::new();
+    collect_entries(ctx.root(), ctx.root(), &mut entries).ok()?;
+    let hit_collect_cap = entries.len() >= MAX_FILES;
+    entries.retain(|entry| entry.path != "Cargo.lock" && !entry.path.ends_with("/Cargo.lock"));
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let header = "PROJECT FILES (root-relative; already current — skip read_project_index unless files change):\n";
+    let mut out = String::from(header);
+    let mut shown = 0usize;
+    let footer_reserve = 72;
+    let body_limit = COMPACT_MAP_MAX_CHARS.saturating_sub(footer_reserve);
+
+    for entry in &entries {
+        if shown >= COMPACT_MAP_MAX_FILES {
+            break;
+        }
+        let line_len = entry.path.len() + 1;
+        if shown > 0 && out.len() + line_len > body_limit {
+            break;
+        }
+        out.push_str(&entry.path);
+        out.push('\n');
+        shown += 1;
+    }
+
+    let remaining = entries.len().saturating_sub(shown);
+    if remaining > 0 || hit_collect_cap {
+        let plus = if hit_collect_cap { "+" } else { "" };
+        out.push_str(&format!(
+            "... ({remaining}{plus} more files; use read_project_index or enhanced_grep)\n"
+        ));
+    }
+
+    Some(out.trim_end_matches('\n').to_owned())
 }
 
 pub(crate) fn read_index(preview_missing: bool) -> Result<String> {
@@ -310,5 +361,48 @@ mod tests {
         assert!(index.contains("src/lib.rs"));
         assert!(!index.contains("target/nope.rs"));
         assert!(index.len() <= DEFAULT_MAX_CHARS + 128);
+    }
+
+    #[test]
+    fn compact_map_is_deterministic_bounded_and_skips_noise() {
+        let scratch =
+            std::env::temp_dir().join(format!("vybrid-compact-scratch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("loose.rs"), "pub fn x() {}\n").unwrap();
+        assert!(compact_project_map_for_root(&ProjectContext::from_root(&scratch)).is_none());
+        let _ = fs::remove_dir_all(&scratch);
+
+        let root = std::env::temp_dir().join(format!("vybrid-compact-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        fs::write(root.join("Cargo.lock"), "# lock\n").unwrap();
+        fs::write(root.join("target/ignored.rs"), "ignored\n").unwrap();
+        for i in 0..75 {
+            fs::write(root.join(format!("src/mod_{i:02}.rs")), "pub fn f() {}\n").unwrap();
+        }
+
+        let ctx = ProjectContext::from_root(&root);
+        let first = compact_project_map_for_root(&ctx).expect("compact map");
+        let second = compact_project_map_for_root(&ctx).expect("compact map");
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(
+            first, second,
+            "compact map must be deterministic for prompt caching"
+        );
+        assert!(first.starts_with("PROJECT FILES"));
+        assert!(first.contains("Cargo.toml"));
+        assert!(first.contains("src/mod_00.rs"));
+        assert!(!first.contains("Cargo.lock"));
+        assert!(!first.contains("target/ignored.rs"));
+        assert!(first.contains("more files; use read_project_index"));
+        assert!(first.len() <= COMPACT_MAP_MAX_CHARS);
+        let path_lines = first
+            .lines()
+            .skip(1)
+            .filter(|line| !line.starts_with("... "))
+            .count();
+        assert!(path_lines <= COMPACT_MAP_MAX_FILES);
     }
 }
