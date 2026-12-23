@@ -273,6 +273,17 @@ pub async fn route_turn(
     Ok(apply_catalog(choice, fit, pinned))
 }
 
+/// Reuse a successful route for a short follow-up. A longer message, a missing
+/// route, or a pinned fallback is classified again. Completion-limit recovery
+/// does not call this.
+pub fn reuse_route(latest: &str, previous: Option<&RouteChoice>) -> Option<RouteChoice> {
+    let previous = previous?;
+    if previous.is_fallback() || latest.chars().count() > FOLLOW_UP_MAX_CHARS {
+        return None;
+    }
+    Some(previous.clone())
+}
+
 /// Resolve matching tiers locally. Otherwise ask Jev on OpenRouter. The caller
 /// validates the selected ID against the chat provider's catalog in both cases.
 pub async fn classify_turn(
@@ -475,6 +486,18 @@ mod tests {
             code_hard: id.into(),
             quick: id.into(),
         }
+    }
+
+    #[test]
+    fn short_follow_up_reuses_a_successful_route_only() {
+        let code = choice("code", "provider/code");
+        let short = "a".repeat(FOLLOW_UP_MAX_CHARS);
+        assert_eq!(reuse_route(&short, Some(&code)).as_ref(), Some(&code));
+        let long = "a".repeat(FOLLOW_UP_MAX_CHARS + 1);
+        assert!(reuse_route(&long, Some(&code)).is_none());
+        let pinned = fallback_choice("provider/base", Some("low confidence"));
+        assert!(reuse_route("continue", Some(&pinned)).is_none());
+        assert!(reuse_route("continue", None).is_none());
     }
 
     #[tokio::test]

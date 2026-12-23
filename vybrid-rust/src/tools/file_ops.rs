@@ -11,6 +11,10 @@ const MIN_READ_FILE_BYTES: usize = 256;
 const MAX_READ_FILE_BYTES: usize = 256 * 1024;
 const MAX_CACHE_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const OUTLINE_MAX_BYTES: usize = 4 * 1024;
+const OUTLINE_ITEM_LIMIT: usize = 64;
+const OUTLINE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const SIGNATURE_CHARS: usize = 120;
 
 #[derive(Debug, Clone, Default)]
 pub struct FileReadCache {
@@ -138,6 +142,350 @@ pub fn normalize_path(path: &str) -> String {
         .to_string()
 }
 
+fn page_limit(max_bytes: Option<usize>) -> usize {
+    max_bytes
+        .unwrap_or(DEFAULT_READ_FILE_BYTES)
+        .clamp(MIN_READ_FILE_BYTES, MAX_READ_FILE_BYTES)
+}
+
+struct RustItem {
+    line: usize,
+    name: String,
+    signature: String,
+}
+
+fn is_rust_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
+
+fn word_rest<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    (!rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')).then_some(rest)
+}
+
+fn ident_at(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    let ident = &text[..end];
+    (ident.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')).then_some(ident)
+}
+
+fn strip_visibility(text: &str) -> &str {
+    let text = text.trim_start();
+    let Some(rest) = word_rest(text, "pub") else {
+        return text;
+    };
+    let rest = rest.trim_start();
+    rest.strip_prefix('(')
+        .and_then(|inside| inside.find(')').map(|end| inside[end + 1..].trim_start()))
+        .unwrap_or(rest)
+}
+
+fn skip_generics(text: &str) -> &str {
+    let text = text.trim_start();
+    if !text.starts_with('<') {
+        return text;
+    }
+    let mut depth = 0i32;
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return text[index + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+fn extern_rest(text: &str) -> Option<&str> {
+    let rest = word_rest(text.trim_start(), "extern")?;
+    let rest = rest.trim_start();
+    let Some(after_quote) = rest.strip_prefix('"') else {
+        return Some(rest);
+    };
+    let end = after_quote.find('"')?;
+    Some(&after_quote[end + 1..])
+}
+
+/// True when qualifiers in front of `text` still reach a `fn` item.
+fn leads_to_fn(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    loop {
+        if word_rest(rest, "fn").is_some() {
+            return true;
+        }
+        let Some(next) = word_rest(rest, "unsafe")
+            .or_else(|| word_rest(rest, "async"))
+            .or_else(|| word_rest(rest, "const"))
+            .or_else(|| extern_rest(rest))
+        else {
+            return false;
+        };
+        rest = next.trim_start();
+    }
+}
+
+/// Last path segment of a type, after references and a leading `::`.
+fn path_tail(text: &str) -> Option<&str> {
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('&') {
+        rest = after.trim_start();
+        if let Some(after_life) = rest.strip_prefix('\'') {
+            let life = ident_at(after_life).unwrap_or("");
+            rest = &after_life[life.len()..];
+        }
+        if let Some(after_mut) = word_rest(rest.trim_start(), "mut") {
+            rest = after_mut;
+        }
+        rest = rest.trim_start();
+    }
+    while let Some(after) = rest.trim_start().strip_prefix("::") {
+        rest = after.trim_start();
+    }
+    rest = skip_generics(rest.trim_start());
+    let mut name = None;
+    loop {
+        rest = rest.trim_start();
+        let Some(segment) = ident_at(rest) else {
+            break;
+        };
+        name = Some(segment);
+        rest = &rest.trim_start()[segment.len()..];
+        let after_generics = skip_generics(rest.trim_start());
+        if let Some(after) = after_generics.trim_start().strip_prefix("::") {
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    name
+}
+
+fn impl_name(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let mut depth = 0i32;
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 5 <= bytes.len() {
+        if text.is_char_boundary(index) {
+            match bytes[index] {
+                b'<' => depth += 1,
+                b'>' if depth > 0 => depth -= 1,
+                b' ' if depth == 0 && text[index..].starts_with(" for ") => {
+                    return path_tail(&text[index + 5..]);
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    path_tail(skip_generics(text))
+}
+
+/// Top-level item name. Indented lines and same-line attributes are skipped.
+///
+/// Qualifiers that still reach `fn` are not the name: `const unsafe fn run`
+/// is `run`. A `static` or `const` item skips a following `mut`. An impl uses
+/// the type after `for`, otherwise the last path segment.
+fn item_name(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let mut rest = strip_visibility(line);
+    loop {
+        rest = rest.trim_start();
+        if let Some(next) = word_rest(rest, "unsafe").or_else(|| word_rest(rest, "async")) {
+            rest = next;
+            continue;
+        }
+        if leads_to_fn(rest) {
+            if let Some(next) = word_rest(rest, "const").or_else(|| extern_rest(rest)) {
+                rest = next;
+                continue;
+            }
+        }
+        break;
+    }
+    let rest = rest.trim_start();
+    for keyword in [
+        "fn", "struct", "enum", "trait", "impl", "mod", "const", "type", "static",
+    ] {
+        let Some(after) = word_rest(rest, keyword) else {
+            continue;
+        };
+        return if keyword == "impl" {
+            impl_name(after)
+        } else if keyword == "const" || keyword == "static" {
+            let after = word_rest(after.trim_start(), "mut").unwrap_or(after);
+            ident_at(after)
+        } else {
+            ident_at(after)
+        };
+    }
+    None
+}
+
+fn clip_signature(line: &str) -> String {
+    line.trim().chars().take(SIGNATURE_CHARS).collect()
+}
+
+fn rust_items(text: &str) -> Vec<RustItem> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let name = item_name(line)?;
+            Some(RustItem {
+                line: index + 1,
+                name: name.to_string(),
+                signature: clip_signature(line),
+            })
+        })
+        .collect()
+}
+
+fn named_items(path: &str, text: &str, symbol: &str) -> Vec<RustItem> {
+    if !is_rust_path(path) {
+        return Vec::new();
+    }
+    rust_items(text)
+        .into_iter()
+        .filter(|item| item.name == symbol)
+        .collect()
+}
+
+/// What an unscoped read of text already in memory should return.
+pub(crate) enum UnscopedRead {
+    /// The text fits in the page. The caller renders that page.
+    Page,
+    /// One exact item. Read from this 1-based line and prefix `note`.
+    Symbol { line: usize, note: String },
+    /// An outline, a symbol miss, or several matches.
+    Text(String),
+}
+
+/// Classify an unscoped read. A range is the caller's responsibility.
+///
+/// `symbol` matches a top-level Rust item exactly. A file larger than
+/// `page_limit` with no symbol returns an outline. `limited` means `text` is
+/// only a prefix of a longer file.
+pub(crate) fn classify_unscoped(
+    path: &str,
+    text: &str,
+    total_bytes: u64,
+    limited: bool,
+    page_limit: usize,
+    symbol: Option<&str>,
+) -> UnscopedRead {
+    let symbol = symbol.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(symbol) = symbol {
+        return match named_items(path, text, symbol).as_slice() {
+            [one] => UnscopedRead::Symbol {
+                line: one.line,
+                note: format!("symbol: {symbol} at line {}", one.line),
+            },
+            [] => UnscopedRead::Text(format!(
+                "{}\nsymbol not found: {symbol}",
+                outline_for_text(path, text, total_bytes, limited)
+            )),
+            many => UnscopedRead::Text(list_symbol_matches(path, symbol, many)),
+        };
+    }
+    if text.len() > page_limit || total_bytes > page_limit as u64 {
+        UnscopedRead::Text(outline_for_text(path, text, total_bytes, limited))
+    } else {
+        UnscopedRead::Page
+    }
+}
+
+/// Outline for a file that does not fit in one read page.
+pub fn outline_for_text(path: &str, text: &str, total_bytes: u64, limited: bool) -> String {
+    let lines = text.lines().count();
+    let mut out = if limited {
+        format!(
+            "Outline of '{path}' (scanned_lines: {lines}, total_bytes: {total_bytes}). Outline scan stopped before the end of the file. Call read_file again with start_line or symbol.\n"
+        )
+    } else {
+        format!(
+            "Outline of '{path}' (total_lines: {lines}, total_bytes: {total_bytes}). Call read_file again with start_line or symbol.\n"
+        )
+    };
+    if !is_rust_path(path) {
+        return out;
+    }
+    let mut shown = 0usize;
+    let mut omitted = 0usize;
+    for item in rust_items(text) {
+        let row = format!("{}: {}\n", item.line, item.signature);
+        if shown >= OUTLINE_ITEM_LIMIT || out.len() + row.len() > OUTLINE_MAX_BYTES {
+            omitted += 1;
+            continue;
+        }
+        out.push_str(&row);
+        shown += 1;
+    }
+    if omitted > 0 {
+        let note = format!("{omitted} further items omitted.\n");
+        if out.len() + note.len() <= OUTLINE_MAX_BYTES {
+            out.push_str(&note);
+        }
+    }
+    out
+}
+
+fn list_symbol_matches(path: &str, symbol: &str, items: &[RustItem]) -> String {
+    let mut out = format!(
+        "Symbol '{symbol}' matched {} items in '{path}'. Call read_file with start_line to read one.\n",
+        items.len()
+    );
+    for item in items {
+        out.push_str(&format!("{}: {}\n", item.line, item.signature));
+    }
+    out
+}
+
+fn scan_prefix(path: &Path) -> Result<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(OUTLINE_SCAN_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > OUTLINE_SCAN_BYTES {
+        bytes.truncate(OUTLINE_SCAN_BYTES as usize);
+        while std::str::from_utf8(&bytes).is_err() && !bytes.is_empty() {
+            bytes.pop();
+        }
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| anyhow::anyhow!("Invalid UTF-8 in '{}': {error}", path.display()))
+}
+
+fn locate_streamed(
+    path: &str,
+    file_path: &Path,
+    len: u64,
+    symbol: Option<&str>,
+    page_limit: usize,
+) -> Result<String> {
+    let text = scan_prefix(file_path)?;
+    let limited = len > OUTLINE_SCAN_BYTES;
+    match classify_unscoped(path, &text, len, limited, page_limit, symbol) {
+        UnscopedRead::Text(body) => Ok(body),
+        UnscopedRead::Symbol { line, note } => {
+            let body = read_streamed_range(path, line, None, None, None)?;
+            Ok(format!("{note}\n{body}"))
+        }
+        UnscopedRead::Page => read_streamed_range(path, 1, None, None, None),
+    }
+}
+
 /// Read a single file
 pub fn read_file(path: &str) -> Result<String> {
     read_file_with_options(path, None, None, None)
@@ -161,6 +509,22 @@ pub fn read_file_with_options_cached(
     max_bytes: Option<usize>,
     cache: Option<&FileReadCache>,
 ) -> Result<String> {
+    read_file_located(path, start_line, line_count, max_bytes, None, cache)
+}
+
+/// Read a file, a range, or a named Rust item.
+///
+/// An unscoped read of a file larger than the page cap returns an outline.
+/// `start_line` or `line_count` keeps the ranged read. `symbol` matches an item
+/// name exactly: `run` selects `fn run` and does not select `fn run_turn`.
+pub fn read_file_located(
+    path: &str,
+    start_line: Option<usize>,
+    line_count: Option<usize>,
+    max_bytes: Option<usize>,
+    symbol: Option<&str>,
+    cache: Option<&FileReadCache>,
+) -> Result<String> {
     let normalized = normalize_path(path);
     let file_path = Path::new(&normalized);
     if !file_path.exists() {
@@ -174,7 +538,13 @@ pub fn read_file_with_options_cached(
         .map_err(|e| anyhow::anyhow!("Failed to stat '{}': {}", normalized, e))?;
     let modified = metadata.modified().ok();
     let len = metadata.len();
+    let symbol = symbol.map(str::trim).filter(|name| !name.is_empty());
+    let ranged = start_line.is_some() || line_count.is_some();
+    let limit = page_limit(max_bytes);
     if len > MAX_CACHE_FILE_BYTES {
+        if !ranged && (symbol.is_some() || len > limit as u64) {
+            return locate_streamed(path, file_path, len, symbol, limit);
+        }
         return read_streamed_range(path, start_line.unwrap_or(1), line_count, max_bytes, None);
     }
     let loaded = if let Some(cache) = cache {
@@ -189,6 +559,25 @@ pub fn read_file_with_options_cached(
 
     let total_lines = content.starts.len();
     let total_bytes = content.text.len();
+    let mut symbol_note = None;
+    let mut start_line = start_line;
+    if !ranged {
+        match classify_unscoped(
+            path,
+            &content.text,
+            total_bytes as u64,
+            false,
+            limit,
+            symbol,
+        ) {
+            UnscopedRead::Page => {}
+            UnscopedRead::Symbol { line, note } => {
+                symbol_note = Some(note);
+                start_line = Some(line);
+            }
+            UnscopedRead::Text(body) => return Ok(body),
+        }
+    }
     let start = start_line.unwrap_or(1).max(1);
     let count = line_count.unwrap_or(usize::MAX);
     let begin = content
@@ -202,10 +591,6 @@ pub fn read_file_with_options_cached(
         .copied()
         .unwrap_or(total_bytes);
     let selected = &content.text[begin..end];
-
-    let limit = max_bytes
-        .unwrap_or(DEFAULT_READ_FILE_BYTES)
-        .clamp(MIN_READ_FILE_BYTES, MAX_READ_FILE_BYTES);
     let body = &selected[..selected.floor_char_boundary(limit)];
     let display_path = crate::project_context::root_relative(file_path);
 
@@ -236,7 +621,11 @@ pub fn read_file_with_options_cached(
     ));
     header.push_str("):\n\n");
 
-    Ok(format!("{header}{body}"))
+    let body = format!("{header}{body}");
+    Ok(match symbol_note {
+        Some(note) => format!("{note}\n{body}"),
+        None => body,
+    })
 }
 
 /// Bounded reads for large files and exact continuation through very long lines.
@@ -744,5 +1133,155 @@ mod tests {
 
         assert!(changed.contains("cache: miss"));
         assert!(changed.contains("second and longer"));
+    }
+
+    fn large_rust_source() -> (std::path::PathBuf, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.rs");
+        let mut text = String::from("fn run() { let _ = \"RUN_BODY\"; }\n");
+        text.push_str(&"// pad\n".repeat(4000));
+        text.push_str("fn run_turn() {\n    let _ = \"LATE_BODY_SENTINEL\";\n}\n");
+        text.push_str("fn run_turn() {\n    let _ = \"SECOND_BODY\";\n}\n");
+        std::fs::write(&path, text).unwrap();
+        (path, dir)
+    }
+
+    #[test]
+    fn small_unscoped_read_returns_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.rs");
+        std::fs::write(&path, "fn run() {}\n").unwrap();
+        let result = read_file(path.to_str().unwrap()).unwrap();
+        assert!(result.contains("fn run() {}"));
+        assert!(!result.contains("Outline of"));
+    }
+
+    #[test]
+    fn large_unscoped_read_returns_an_outline_without_the_later_body() {
+        let (path, _dir) = large_rust_source();
+        let result = read_file(path.to_str().unwrap()).unwrap();
+        assert!(result.starts_with("Outline of"));
+        assert!(result.contains("fn run_turn()"));
+        assert!(!result.contains("LATE_BODY_SENTINEL"));
+        assert!(result.contains("total_lines"));
+        assert!(result.contains("total_bytes"));
+    }
+
+    #[test]
+    fn symbol_reads_the_matching_item_and_not_a_longer_name() {
+        let (path, _dir) = large_rust_source();
+        let run =
+            read_file_located(path.to_str().unwrap(), None, None, None, Some("run"), None).unwrap();
+        assert!(run.contains("symbol: run at line 1"));
+        assert!(run.contains("RUN_BODY"));
+        assert!(!run.contains("LATE_BODY_SENTINEL"));
+
+        let longer = read_file_located(
+            path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            Some("run_turn"),
+            None,
+        )
+        .unwrap();
+        assert!(longer.contains("matched 2 items"));
+        assert!(!longer.contains("LATE_BODY_SENTINEL"));
+        assert!(!longer.contains("SECOND_BODY"));
+
+        let missing = read_file_located(
+            path.to_str().unwrap(),
+            None,
+            None,
+            None,
+            Some("absent"),
+            None,
+        )
+        .unwrap();
+        assert!(missing.contains("symbol not found: absent"));
+        assert!(missing.contains("Outline of"));
+    }
+
+    #[test]
+    fn start_line_still_returns_the_requested_range() {
+        let (path, _dir) = large_rust_source();
+        let result =
+            read_file_with_options(path.to_str().unwrap(), Some(1), Some(1), None).unwrap();
+        assert!(result.contains("fn run()"));
+        assert!(result.contains("returned_lines: 1-1"));
+        assert!(!result.starts_with("Outline of"));
+    }
+
+    #[test]
+    fn read_multiple_files_outlines_a_large_file() {
+        let (path, _dir) = large_rust_source();
+        let result = read_multiple_files(&[path.to_str().unwrap()]).unwrap();
+        assert!(result.contains("Outline of"));
+        assert!(!result.contains("LATE_BODY_SENTINEL"));
+    }
+
+    #[test]
+    fn qualified_items_keep_their_real_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qualified.rs");
+        let text = [
+            "fn unsafe() {",
+            "    let _ = \"FALSE_UNSAFE\";",
+            "}",
+            "const unsafe fn run() {",
+            "    let _ = \"UNSAFE_FN_BODY\";",
+            "}",
+            "fn mut() {",
+            "    let _ = \"FALSE_MUT\";",
+            "}",
+            "static mut COUNTER: usize = 1;",
+            "fn crate() {",
+            "    let _ = \"FALSE_CRATE\";",
+            "}",
+            "impl crate::Foo {",
+            "    fn method() { let _ = \"IMPL_BODY\"; }",
+            "}",
+            "impl crate::Trait for crate::Bar {",
+            "}",
+            "const VALUE: usize = 1;",
+            "pub(crate) async unsafe fn launch() {",
+            "    let _ = \"LAUNCH_BODY\";",
+            "}",
+            "",
+        ]
+        .join("\n");
+        std::fs::write(&path, &text).unwrap();
+        let path = path.to_str().unwrap();
+        let read =
+            |symbol: &str| read_file_located(path, None, None, None, Some(symbol), None).unwrap();
+
+        let run = read("run");
+        assert!(run.contains("symbol: run at line 4"), "{run}");
+        assert!(run.contains("UNSAFE_FN_BODY"), "{run}");
+
+        let unsafe_fn = read("unsafe");
+        assert!(unsafe_fn.contains("FALSE_UNSAFE"), "{unsafe_fn}");
+        assert!(!unsafe_fn.contains("matched"), "{unsafe_fn}");
+
+        let counter = read("COUNTER");
+        assert!(counter.contains("symbol: COUNTER at line 10"), "{counter}");
+        let mut_fn = read("mut");
+        assert!(mut_fn.contains("FALSE_MUT"), "{mut_fn}");
+        assert!(!mut_fn.contains("matched"), "{mut_fn}");
+
+        let foo = read("Foo");
+        assert!(foo.contains("symbol: Foo at line 14"), "{foo}");
+        assert!(foo.contains("IMPL_BODY"), "{foo}");
+        let bar = read("Bar");
+        assert!(bar.contains("symbol: Bar at line 17"), "{bar}");
+        let crate_fn = read("crate");
+        assert!(crate_fn.contains("FALSE_CRATE"), "{crate_fn}");
+        assert!(!crate_fn.contains("matched"), "{crate_fn}");
+
+        let value = read("VALUE");
+        assert!(value.contains("symbol: VALUE at line 19"), "{value}");
+        let launch = read("launch");
+        assert!(launch.contains("symbol: launch at line 20"), "{launch}");
+        assert!(launch.contains("LAUNCH_BODY"), "{launch}");
     }
 }

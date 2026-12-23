@@ -89,7 +89,7 @@ fn build_all_tools() -> Vec<Tool> {
             tool_type: "function".to_string(),
             function: FunctionDef {
                 name: "read_file".to_string(),
-                description: "Read a file or range. Lines start at 1. Continue with start_byte=next_byte (overrides start_line).".to_string(),
+                description: "Read a file or range. Lines start at 1. A file larger than the page, with no start_line, line_count, or symbol, returns an outline. symbol matches a top-level Rust item name exactly. Continue with start_byte=next_byte (overrides start_line).".to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -97,7 +97,8 @@ fn build_all_tools() -> Vec<Tool> {
                         "start_line": {"type": "integer"},
                         "start_byte": {"type": "integer", "minimum": 0},
                         "line_count": {"type": "integer"},
-                        "max_bytes": {"type": "integer"}
+                        "max_bytes": {"type": "integer"},
+                        "symbol": {"type": "string", "description": "Exact top-level item name, such as run_turn."}
                     },
                     "required": ["file_path"]
                 }),
@@ -194,7 +195,7 @@ fn build_all_tools() -> Vec<Tool> {
             tool_type: "function".to_string(),
             function: FunctionDef {
                 name: "run_cargo".to_string(),
-                description: "Run a Cargo subcommand (required). Use literal extra_args without shell syntax. Choose json for compiler summaries.".to_string(),
+                description: "Run a Cargo subcommand. check, test, and clippy default to JSON diagnostics; pass diagnostic_format human for the compiler log. Use literal extra_args without shell syntax.".to_string(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -205,7 +206,8 @@ fn build_all_tools() -> Vec<Tool> {
                         "extra_args": {"type": "array", "items": {"type": "string"}},
                         "diagnostic_format": {"type": "string", "enum": ["human", "json"]},
                         "working_directory": {"type": "string"}
-                    }
+                    },
+                    "required": ["subcommand"]
                 }),
             },
         },

@@ -1,4 +1,5 @@
 use crate::client::groq::Message;
+use crate::client::jev::RouteChoice;
 use crate::tools::output::{truncate_utf8_middle, ToolOutputStore};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -79,7 +80,6 @@ pub(crate) fn estimate_message_tokens(message: &Message) -> u32 {
 struct SummaryPlan {
     prefix: Vec<Message>,
     first_kept_index: usize,
-    covered_task_keys: Vec<String>,
 }
 
 /// A single generation may retry the same latest tool batch with a smaller
@@ -176,7 +176,8 @@ pub struct Conversation {
     /// maximizes Groq prompt-cache hits.
     request_floor: usize,
     pinned: BTreeMap<String, Message>,
-    next_task_id: u64,
+    /// Last cloud route for this conversation. Not part of the model request.
+    last_route: Option<RouteChoice>,
 }
 
 impl Conversation {
@@ -190,7 +191,7 @@ impl Conversation {
             }],
             request_floor: 1,
             pinned: BTreeMap::new(),
-            next_task_id: 0,
+            last_route: None,
         }
     }
 
@@ -207,16 +208,16 @@ impl Conversation {
         self.messages.push(message);
     }
 
-    /// User-authored task text survives automatic windowing. Corrective harness
-    /// notes deliberately use add_user_message instead of replacing this anchor.
+    /// The first and latest user tasks survive automatic windowing. Corrective
+    /// harness notes deliberately use add_user_message instead of replacing this
+    /// anchor. The prior task stays local for routing and is not copied back
+    /// into a later request.
     pub fn add_task_message(&mut self, content: &str) {
         self.add_user_message(content);
         let message = self.messages.last().unwrap().clone();
-        self.next_task_id += 1;
-        self.pinned.insert(
-            format!("task_history:{:020}", self.next_task_id),
-            message.clone(),
-        );
+        if let Some(latest) = self.pinned.get("task_latest").cloned() {
+            self.pinned.insert("task_previous".into(), latest);
+        }
         self.pinned
             .entry("task_origin".into())
             .or_insert_with(|| message.clone());
@@ -231,13 +232,17 @@ impl Conversation {
 
     /// The user task before [`Self::latest_task_text`], when one exists.
     pub fn previous_task_text(&self) -> Option<String> {
-        if self.next_task_id < 2 {
-            return None;
-        }
-        let key = format!("task_history:{:020}", self.next_task_id - 1);
         self.pinned
-            .get(&key)
+            .get("task_previous")
             .and_then(|message| message.content.clone())
+    }
+
+    pub fn last_route(&self) -> Option<&RouteChoice> {
+        self.last_route.as_ref()
+    }
+
+    pub fn set_last_route(&mut self, choice: RouteChoice) {
+        self.last_route = Some(choice);
     }
 
     /// Append a context revision only when it changes; never rewrite a live prefix.
@@ -263,7 +268,12 @@ impl Conversation {
     fn missing_pins(&self, floor: usize) -> Vec<&Message> {
         let tail = &self.messages[floor.min(self.messages.len())..];
         let mut missing: Vec<&Message> = Vec::new();
-        for pin in self.pinned.values() {
+        for (key, pin) in &self.pinned {
+            // The prior task is routing state. Reattaching it would change the
+            // cached prefix on every new question.
+            if key == "task_previous" {
+                continue;
+            }
             if !tail
                 .iter()
                 .chain(missing.iter().copied())
@@ -378,7 +388,7 @@ impl Conversation {
     pub fn clear_keeping_system(&mut self) {
         self.request_floor = 1;
         self.pinned.clear();
-        self.next_task_id = 0;
+        self.last_route = None;
         if let Some(system_msg) = self.messages.first().cloned() {
             if system_msg.role == "system" {
                 self.messages = vec![system_msg];
@@ -474,7 +484,7 @@ impl Conversation {
     }
 
     pub fn apply_manual_compaction(&mut self, summary: &str, first_kept_index: usize) -> bool {
-        let Some(plan) = self.plan_summary(summary, first_kept_index, true) else {
+        let Some(plan) = self.plan_summary(summary, first_kept_index) else {
             return false;
         };
         self.install_summary(plan);
@@ -489,7 +499,7 @@ impl Conversation {
         end: usize,
         archive: impl FnOnce(&[Message]) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
-        let Some(plan) = self.plan_summary(excerpt, end, false) else {
+        let Some(plan) = self.plan_summary(excerpt, end) else {
             return Ok(false);
         };
         archive(&self.messages[1..end])?;
@@ -497,12 +507,7 @@ impl Conversation {
         Ok(true)
     }
 
-    fn plan_summary(
-        &self,
-        summary: &str,
-        first_kept_index: usize,
-        summarize_tasks: bool,
-    ) -> Option<SummaryPlan> {
+    fn plan_summary(&self, summary: &str, first_kept_index: usize) -> Option<SummaryPlan> {
         if summary.trim().is_empty()
             || first_kept_index <= 1
             || first_kept_index >= self.messages.len()
@@ -519,31 +524,7 @@ impl Conversation {
         };
 
         let mut next = vec![self.messages[0].clone(), summary_message];
-        let covered_tasks: Vec<_> = self
-            .pinned
-            .iter()
-            .filter(|(key, message)| {
-                summarize_tasks
-                    && key.starts_with("task_history:")
-                    && self.messages[1..first_kept_index]
-                        .iter()
-                        .any(|m| m.content == message.content)
-            })
-            .map(|(key, message)| (key.clone(), message.content.clone()))
-            .collect();
         let mut pins = self.missing_pins(first_kept_index);
-        pins.retain(|message| {
-            self.pinned
-                .get("task_origin")
-                .is_some_and(|m| m.content == message.content)
-                || self
-                    .pinned
-                    .get("task_latest")
-                    .is_some_and(|m| m.content == message.content)
-                || !covered_tasks
-                    .iter()
-                    .any(|(_, content)| *content == message.content)
-        });
         if let Some(old_summary) = self.pinned.get("summary") {
             pins.retain(|m| m.content != old_summary.content);
         }
@@ -553,10 +534,9 @@ impl Conversation {
             .chain(&self.messages[first_kept_index..])
             .map(estimate_message_tokens)
             .fold(0, u32::saturating_add);
-        (next_tokens < self.estimate_active_tokens()).then(|| SummaryPlan {
+        (next_tokens < self.estimate_active_tokens()).then_some(SummaryPlan {
             prefix: next,
             first_kept_index,
-            covered_task_keys: covered_tasks.into_iter().map(|(key, _)| key).collect(),
         })
     }
 
@@ -565,9 +545,6 @@ impl Conversation {
         plan.prefix
             .extend(self.messages.drain(plan.first_kept_index..));
         self.messages = plan.prefix;
-        for key in plan.covered_task_keys {
-            self.pinned.remove(&key);
-        }
         self.request_floor = 1;
     }
 

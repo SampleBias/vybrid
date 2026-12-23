@@ -45,7 +45,7 @@ may lack a final `task` event, so check for unmatched request IDs before drawing
 
 Exercise the [eight Rust scenarios](rust_agent_scenarios.md) and these boundaries.
 
-- Carry early and follow-up constraints past 36k estimated history tokens.
+- Carry the first task and the latest follow-up past 36k estimated history tokens. A constraint that appears only in a middle turn stays visible while it is inside the active window or a summary.
 - Reuse 8k characters of docs and 4k of memory, then change the docs and switch directories.
 - Edit several files with key evidence in the middle and a test failure near the end of the log.
 - Continue reading a long line containing multibyte identifiers across byte boundaries.

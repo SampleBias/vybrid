@@ -31,6 +31,18 @@ impl DiagnosticFormat {
     }
 }
 
+/// `check`, `test`, and `clippy` use the JSON summary unless the caller asks
+/// for a format. Other subcommands stay on the human log.
+pub fn default_diagnostic_format(subcommand: &str, requested: Option<&str>) -> DiagnosticFormat {
+    if let Some(value) = requested {
+        return DiagnosticFormat::parse(Some(value));
+    }
+    match subcommand {
+        "check" | "test" | "clippy" => DiagnosticFormat::Json,
+        _ => DiagnosticFormat::Human,
+    }
+}
+
 fn subcommand_accepts_release(subcommand: &str) -> bool {
     matches!(
         subcommand,
@@ -478,6 +490,65 @@ mod tests {
                 .map(String::from)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn compiler_subcommands_default_to_the_json_summary() {
+        for subcommand in ["check", "test", "clippy"] {
+            let format = default_diagnostic_format(subcommand, None);
+            let args =
+                cargo_executable_args_with_diagnostics(subcommand, false, None, None, &[], format);
+            assert!(
+                args.iter().any(|arg| arg == "--message-format=json"),
+                "{subcommand}"
+            );
+        }
+        for subcommand in ["fmt", "build"] {
+            let format = default_diagnostic_format(subcommand, None);
+            let args =
+                cargo_executable_args_with_diagnostics(subcommand, false, None, None, &[], format);
+            assert!(
+                args.iter().all(|arg| arg != "--message-format=json"),
+                "{subcommand}"
+            );
+        }
+        let human = cargo_executable_args_with_diagnostics(
+            "check",
+            false,
+            None,
+            None,
+            &[],
+            default_diagnostic_format("check", Some("human")),
+        );
+        assert!(human.iter().all(|arg| arg != "--message-format=json"));
+        let json = cargo_executable_args_with_diagnostics(
+            "check",
+            false,
+            None,
+            None,
+            &[],
+            default_diagnostic_format("check", Some("json")),
+        );
+        assert!(json.iter().any(|arg| arg == "--message-format=json"));
+    }
+
+    #[test]
+    fn json_summary_keeps_the_primary_span() {
+        let line = r#"{"reason":"compiler-message","message":{"level":"error","message":"borrow","code":{"code":"E0502"},"spans":[{"file_name":"src/lib.rs","line_start":4,"column_start":5,"is_primary":true,"label":"here"}]}}"#;
+        let summary = summarize_json_diagnostics(line).unwrap();
+        assert!(summary.contains("Rust diagnostic summary"));
+        assert!(summary.contains("src/lib.rs:4:5"));
+        assert!(summary.contains("E0502"));
+    }
+
+    #[test]
+    fn run_cargo_schema_requires_subcommand() {
+        let tool = crate::tools::definitions::get_all_tools()
+            .iter()
+            .find(|tool| tool.function.name == "run_cargo")
+            .unwrap();
+        let required = tool.function.parameters["required"].as_array().unwrap();
+        assert!(required.iter().any(|value| value == "subcommand"));
     }
 
     #[test]

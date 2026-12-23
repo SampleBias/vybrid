@@ -311,7 +311,6 @@ fn tasks_and_context_survive_windowing_without_duplicate_snapshots() {
         "TASK: preserve the parser API",
         "Continue; also preserve Unicode.",
         "Updated project docs",
-        "Keep the existing timeout behavior too.",
     ] {
         assert_eq!(
             request
@@ -323,7 +322,40 @@ fn tasks_and_context_survive_windowing_without_duplicate_snapshots() {
     }
     assert!(!request
         .iter()
+        .any(|m| m.content.as_deref() == Some("Keep the existing timeout behavior too.")));
+    assert!(!request
+        .iter()
         .any(|m| m.content.as_deref() == Some("Original project docs")));
+}
+
+#[test]
+fn slid_task_window_keeps_the_request_prefix_stable() {
+    let mut c = Conversation::new("system");
+    c.add_task_message("ORIGIN keep the parser");
+    for i in 0..40 {
+        c.add_task_message(&format!("middle {i}: {}", "x".repeat(2_000)));
+    }
+    let first = c.messages_for_request_with_budget(8_000).into_owned();
+    assert!(first
+        .iter()
+        .any(|m| m.content.as_deref() == Some("ORIGIN keep the parser")));
+    assert!(!first.iter().any(|m| {
+        m.content
+            .as_deref()
+            .is_some_and(|text| text.starts_with("middle 0:"))
+    }));
+    c.add_task_message("next one");
+    c.add_task_message("next two");
+    let second = c.messages_for_request_with_budget(8_000).into_owned();
+    assert_eq!(
+        serde_json::to_string(&first).unwrap(),
+        serde_json::to_string(&second[..first.len()]).unwrap()
+    );
+    assert!(!second.iter().any(|m| {
+        m.content
+            .as_deref()
+            .is_some_and(|text| text.starts_with("middle 0:"))
+    }));
 }
 
 #[test]
@@ -414,7 +446,9 @@ fn large_file_reads_are_bounded_and_support_utf8_byte_continuation() {
     let path = fixture.file("long.txt", &format!("{prefix}café 🦀"));
     let first =
         file_ops::read_file_with_options(path.to_str().unwrap(), None, None, Some(1024)).unwrap();
-    assert!(first.contains("cache: streamed"));
+    assert!(first.starts_with("Outline of"));
+    assert!(first.contains("total_bytes"));
+    assert!(!first.contains("café"));
     assert!(first.len() < 1400);
     let last = file_ops::read_streamed_range(
         path.to_str().unwrap(),

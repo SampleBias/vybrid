@@ -50,7 +50,7 @@ fn advertised(write: bool) -> Vec<Tool> {
             }
         }
         let description = match tool.function.name.as_str() {
-            "read_file" => "Read a relative path. Lines start at 1. Continue with start_byte=next_byte.",
+            "read_file" => "Read a relative path. Lines start at 1. A file larger than the page returns an outline until start_line or symbol is set. Continue with start_byte=next_byte.",
             "read_multiple_files" => "Read up to 8 relative paths. Continue partial files with read_file.",
             "rust_lsp_query" => "Rust Analyzer. Supply file_path except for status or global diagnostics. Positions are zero-based UTF-16.",
             "create_file" => {
@@ -489,22 +489,34 @@ fn argument<'a>(args: &'a Value, keys: &[&str]) -> Result<&'a str> {
         .with_context(|| format!("missing {}", keys[0]))
 }
 
-fn excerpt(text: &str, args: &Value) -> Result<String> {
+fn page_bytes(args: &Value) -> usize {
+    args["max_bytes"].as_u64().unwrap_or(8192).clamp(1, 65536) as usize
+}
+
+fn has_range(args: &Value) -> bool {
+    args["start_byte"].as_u64().is_some()
+        || args["start_line"].as_u64().is_some()
+        || args["line_count"].as_u64().is_some()
+}
+
+fn window(text: &str, args: &Value, start_line: Option<u64>) -> Result<String> {
     let start = if let Some(offset) = args["start_byte"].as_u64() {
         offset as usize
     } else {
-        let skip = args["start_line"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
+        let skip = start_line
+            .or_else(|| args["start_line"].as_u64())
+            .unwrap_or(1)
+            .saturating_sub(1) as usize;
         text.split_inclusive('\n').take(skip).map(str::len).sum()
     };
     let rest = text.get(start..).context("invalid UTF-8 byte offset")?;
     let count = args["line_count"].as_u64().unwrap_or(u64::MAX) as usize;
-    let bytes = args["max_bytes"].as_u64().unwrap_or(8192).clamp(1, 65536) as usize;
     let len = rest
         .split_inclusive('\n')
         .take(count)
         .map(str::len)
         .sum::<usize>()
-        .min(bytes);
+        .min(page_bytes(args));
     let len = rest.floor_char_boundary(len);
     Ok(format!(
         "{} bytes, next_byte {}, more {}\n{}",
@@ -513,6 +525,30 @@ fn excerpt(text: &str, args: &Value) -> Result<String> {
         start + len < text.len(),
         &rest[..len]
     ))
+}
+
+/// Honor the advertised read: an unscoped file larger than the page is an
+/// outline, and `symbol` selects one top-level Rust item. An explicit
+/// `start_line`, `line_count`, or `start_byte` keeps the ranged page.
+fn excerpt(path: &str, text: &str, args: &Value) -> Result<String> {
+    if !has_range(args) {
+        match file_ops::classify_unscoped(
+            path,
+            text,
+            text.len() as u64,
+            false,
+            page_bytes(args),
+            args["symbol"].as_str(),
+        ) {
+            file_ops::UnscopedRead::Page => {}
+            file_ops::UnscopedRead::Symbol { line, note } => {
+                let body = window(text, args, Some(line as u64))?;
+                return Ok(format!("{note}\n{body}"));
+            }
+            file_ops::UnscopedRead::Text(body) => return Ok(body),
+        }
+    }
+    window(text, args, None)
 }
 
 async fn ensure_visible(root: &Path, path: &str) -> Result<()> {
@@ -549,7 +585,7 @@ pub(super) async fn read_one(
 ) -> Result<String> {
     ensure_visible(root, path).await?;
     let version = read_version(root, path).await?;
-    let body = excerpt(&version.text, args)?;
+    let body = excerpt(path, &version.text, args)?;
     if let Some(worker) = access.filter(|a| a.owns(path)) {
         worker.reads.insert(path.to_owned(), version);
     }
@@ -1060,5 +1096,49 @@ mod tests {
             assert!(ensure_visible(root.path(), path).await.is_err(), "{path}");
         }
         ensure_visible(root.path(), "new file.rs").await.unwrap();
+    }
+
+    #[test]
+    fn unscoped_read_outlines_a_large_file_and_symbol_selects_one_item() {
+        let mut text = String::from("fn run() {\n    let _ = \"RUN_BODY\";\n}\n");
+        text.push_str(&"// pad\n".repeat(2000));
+        text.push_str("fn run_turn() {\n    let _ = \"LATE_BODY\";\n}\n");
+        text.push_str("fn run_turn() {\n    let _ = \"SECOND_BODY\";\n}\n");
+
+        let outline = excerpt("src/lib.rs", &text, &json!({})).unwrap();
+        assert!(outline.starts_with("Outline of 'src/lib.rs'"), "{outline}");
+        assert!(outline.contains("fn run_turn()"), "{outline}");
+        assert!(!outline.contains("RUN_BODY"), "{outline}");
+        assert!(!outline.contains("LATE_BODY"), "{outline}");
+
+        let run = excerpt("src/lib.rs", &text, &json!({"symbol": "run"})).unwrap();
+        assert!(run.contains("symbol: run at line 1"), "{run}");
+        assert!(run.contains("RUN_BODY"), "{run}");
+        assert!(run.contains("next_byte"), "{run}");
+        assert!(!run.contains("LATE_BODY"), "{run}");
+
+        let many = excerpt("src/lib.rs", &text, &json!({"symbol": "run_turn"})).unwrap();
+        assert!(many.contains("matched 2 items"), "{many}");
+        assert!(!many.contains("LATE_BODY"), "{many}");
+        assert!(!many.contains("SECOND_BODY"), "{many}");
+
+        let missing = excerpt("src/lib.rs", &text, &json!({"symbol": "absent"})).unwrap();
+        assert!(missing.contains("symbol not found: absent"), "{missing}");
+        assert!(missing.contains("Outline of 'src/lib.rs'"), "{missing}");
+
+        let ranged = excerpt(
+            "src/lib.rs",
+            &text,
+            &json!({"start_line": 1, "line_count": 1}),
+        )
+        .unwrap();
+        assert!(ranged.contains("fn run() {"), "{ranged}");
+        assert!(ranged.contains("next_byte"), "{ranged}");
+        assert!(!ranged.starts_with("Outline of"), "{ranged}");
+
+        let small = excerpt("src/lib.rs", "fn run() {}\n", &json!({})).unwrap();
+        assert!(small.contains("fn run() {}\n"), "{small}");
+        assert!(small.contains("next_byte"), "{small}");
+        assert!(!small.contains("Outline of"), "{small}");
     }
 }

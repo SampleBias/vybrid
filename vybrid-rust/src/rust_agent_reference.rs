@@ -26,7 +26,7 @@ pub const RUST_COMPILE_FIX_LOOP: &str = r#"Compile / fix loop (Rust):
 1. Inspect crate shape first (`rust_project_snapshot` or `cargo_metadata`) when the project is unfamiliar.
 2. Prefer `cargo check` first — fastest feedback while fixing errors.
 3. Fix compiler **errors** (not warnings) from top to bottom; rustc order matters when errors cascade.
-4. Use `diagnostic_format: "json"` on `run_cargo` when compiler output is noisy or Rust-specific root causes matter.
+4. `check`, `test`, and `clippy` default to JSON diagnostics. Pass `diagnostic_format: "human"` only when the rendered compiler log is required.
 5. After it type-checks, run `cargo test` (and `cargo clippy` when appropriate).
 6. For iteration speed, use `check` repeatedly; use full `build` when you need linked artifacts or release mode.
 7. Read stderr carefully: error codes (E0xxx), file paths, and line numbers are authoritative."#;

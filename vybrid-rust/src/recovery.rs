@@ -61,7 +61,7 @@ impl Recovery {
             spinner.finish().await;
             match decision {
                 Ok(Some(next)) => {
-                    crate::print_route(&tiers, &next);
+                    crate::print_route(&tiers, &next, false);
                     *self = Self::Rerouted(failed.to_owned());
                     return Ok(Some(next.model));
                 }

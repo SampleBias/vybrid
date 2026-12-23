@@ -170,14 +170,16 @@ async fn execute_tool_inner(
             let start_line = args["start_line"].as_u64().map(|n| n as usize);
             let line_count = args["line_count"].as_u64().map(|n| n as usize);
             let max_bytes = args["max_bytes"].as_u64().map(|n| n as usize);
+            let symbol = args["symbol"].as_str();
             if let Some(start_byte) = args["start_byte"].as_u64() {
                 file_ops::read_streamed_range(path, 1, line_count, max_bytes, Some(start_byte))
             } else {
-                file_ops::read_file_with_options_cached(
+                file_ops::read_file_located(
                     path,
                     start_line,
                     line_count,
                     max_bytes,
+                    symbol,
                     Some(&runtime.file_read_cache),
                 )
             }
@@ -297,7 +299,8 @@ async fn execute_tool_inner(
             let release = args["release"].as_bool().unwrap_or(false);
             let package = args["package"].as_str();
             let manifest_path = args["manifest_path"].as_str();
-            let diagnostic_format = cargo::DiagnosticFormat::parse(
+            let diagnostic_format = cargo::default_diagnostic_format(
+                subcommand,
                 args["diagnostic_format"]
                     .as_str()
                     .or_else(|| args["message_format"].as_str()),

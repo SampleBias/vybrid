@@ -71,9 +71,11 @@ fn requested_files(input: &str) -> Option<FileRequest<'_>> {
     })
 }
 
+const PREVIEW_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+
 // Walk from an open project directory. Never follow a symlink, even if a
 // parent is replaced between the Git check and the open.
-fn read_source(root: &Path, path: &str, remaining: usize) -> Option<String> {
+fn open_source(root: &Path, path: &str) -> Option<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let mut dir = fs::open(root, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
     let mut parts = path.split('/');
@@ -81,7 +83,14 @@ fn read_source(root: &Path, path: &str, remaining: usize) -> Option<String> {
     for part in parts {
         dir = fs::openat(&dir, part, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
     }
-    let file = File::from(fs::openat(&dir, name, flags, Mode::empty()).ok()?);
+    Some(File::from(
+        fs::openat(&dir, name, flags, Mode::empty()).ok()?,
+    ))
+}
+
+#[cfg(test)]
+fn read_source(root: &Path, path: &str, remaining: usize) -> Option<String> {
+    let file = open_source(root, path)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.nlink() != 1 || meta.len() > remaining as u64 {
         return None;
@@ -91,6 +100,49 @@ fn read_source(root: &Path, path: &str, remaining: usize) -> Option<String> {
         .read_to_string(&mut text)
         .ok()?;
     (text.len() as u64 == meta.len() && !text.contains('\0')).then_some(text)
+}
+
+/// Attach the whole file when it fits in both `remaining` and the 6 KiB
+/// complete budget. A file that fits that budget but not `remaining` returns
+/// `None`, and the caller drops the preload. A larger regular UTF-8 file
+/// contributes an outline and does not change `remaining`.
+fn preview_source(root: &Path, path: &str, remaining: &mut usize) -> Option<String> {
+    let file = open_source(root, path)?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return None;
+    }
+    let len = meta.len();
+    let mut text = String::new();
+    file.take(PREVIEW_SCAN_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    if len <= *remaining as u64 && text.len() as u64 == len {
+        *remaining -= text.len();
+        return Some(format!(
+            "Content of '{path}' (complete, {} bytes):\n\n{text}",
+            text.len()
+        ));
+    }
+    // A file that could be attached whole, but not beside the others, drops the
+    // whole preload. Outlines are only for files larger than the complete budget.
+    if len <= MAX_BYTES as u64 && text.len() as u64 == len {
+        return None;
+    }
+    if text.len() as u64 > PREVIEW_SCAN_BYTES {
+        let mut end = PREVIEW_SCAN_BYTES as usize;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    let limited = len > text.len() as u64;
+    Some(crate::tools::file_ops::outline_for_text(
+        path, &text, len, limited,
+    ))
 }
 
 async fn snapshot(paths: &[&str]) -> Option<String> {
@@ -119,12 +171,7 @@ async fn snapshot(paths: &[&str]) -> Option<String> {
         let mut files = Vec::with_capacity(names.len());
         let mut remaining = MAX_BYTES;
         for path in names {
-            let text = read_source(&root, &path, remaining)?;
-            remaining -= text.len();
-            files.push(format!(
-                "Content of '{path}' (complete, {} bytes):\n\n{text}",
-                text.len()
-            ));
+            files.push(preview_source(&root, &path, &mut remaining)?);
         }
         Some(files.join("\n\n---\n\n"))
     })
@@ -297,5 +344,33 @@ mod tests {
             std::fs::write(root.join("binary.rs"), bytes).unwrap();
             assert_eq!(read("binary.rs"), None);
         }
+    }
+
+    #[test]
+    fn preview_keeps_a_small_file_and_outlines_a_large_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn small() {}\n").unwrap();
+        let mut remaining = 6 * 1024;
+        let small = preview_source(root, "src/a.rs", &mut remaining).unwrap();
+        assert!(small.contains("complete"));
+        assert!(small.contains("fn small() {}"));
+        assert!(remaining < 6 * 1024);
+
+        let mut large = String::from("fn early() {}\n");
+        large.push_str(&"x".repeat(20 * 1024));
+        large.push_str("\nfn late_marker() {\n    let _unique = \"LATE_BODY_SENTINEL\";\n}\n");
+        std::fs::write(root.join("src/big.rs"), &large).unwrap();
+        let before = remaining;
+        let outline = preview_source(root, "src/big.rs", &mut remaining).unwrap();
+        assert_eq!(remaining, before);
+        assert!(outline.starts_with("Outline of 'src/big.rs'"));
+        assert!(outline.contains("fn late_marker()"));
+        assert!(!outline.contains("LATE_BODY_SENTINEL"));
+        assert!(preview_source(root, "missing.rs", &mut remaining).is_none());
+        let mut tight = 8usize;
+        assert!(preview_source(root, "src/a.rs", &mut tight).is_none());
+        assert_eq!(tight, 8);
     }
 }

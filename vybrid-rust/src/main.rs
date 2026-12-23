@@ -568,7 +568,8 @@ async fn run_turn(
     if let Some(project) = ctx.project {
         let mut context = inject_project_context("", project.docs, project.store);
         if ctx.tool_runtime.interactive_chat {
-            context.push_str("\n\nBatch independent tools in one reply. For example, request cargo check and cargo test together as two run_cargo calls. Wait for results before dependent actions.");
+            context.push_str("\n\n");
+            context.push_str(interactive_batch_hint());
         }
         if ctx.conversation.set_context_snapshot(
             "project",
@@ -697,21 +698,38 @@ fn turn_tools(runtime: &ToolRuntime) -> &'static [Tool] {
 /// Resolve the initial model. A completion limit can trigger one reassessment.
 async fn route_cloud_turn(
     config: &Config,
-    conversation: &Conversation,
+    conversation: &mut Conversation,
     client: GroqClient,
     tiers: &jev::TierModels,
     groq_catalog: Option<&[GroqModel]>,
 ) -> GroqClient {
     let direct = tiers.shared_model().is_some();
-    let mut spinner = ui::SpinnerGuard::status(if direct { "models" } else { "jev" });
-    let (latest, previous) = if direct {
-        (String::new(), None)
+    let latest = if direct {
+        String::new()
     } else {
-        (
-            conversation.latest_task_text().unwrap_or_default(),
-            conversation.previous_task_text(),
-        )
+        conversation.latest_task_text().unwrap_or_default()
     };
+    if !direct {
+        if let Some(reused) = jev::reuse_route(&latest, conversation.last_route()) {
+            let choice = if matches!(config.llm_provider, LlmProvider::Groq) {
+                match groq_catalog {
+                    Some(catalog) => jev::apply_groq_catalog(reused, Some(catalog), client.model()),
+                    None => reused,
+                }
+            } else {
+                reused
+            };
+            conversation.set_last_route(choice.clone());
+            print_route(tiers, &choice, true);
+            return client.with_model(choice.model);
+        }
+    }
+    let previous = if direct {
+        None
+    } else {
+        conversation.previous_task_text()
+    };
+    let mut spinner = ui::SpinnerGuard::status(if direct { "models" } else { "jev" });
     let api_key = config.openrouter_api_key.as_deref().unwrap_or("");
     let routed = if matches!(config.llm_provider, LlmProvider::Groq) {
         jev::classify_turn(api_key, &latest, previous.as_deref(), tiers, client.model())
@@ -723,7 +741,10 @@ async fn route_cloud_turn(
     spinner.finish().await;
     match routed {
         Ok(choice) => {
-            print_route(tiers, &choice);
+            if !direct {
+                conversation.set_last_route(choice.clone());
+            }
+            print_route(tiers, &choice, false);
             client.with_model(choice.model)
         }
         Err(error) => {
@@ -736,12 +757,30 @@ async fn route_cloud_turn(
                 ))
                 .yellow()
             );
+            if !direct {
+                conversation.set_last_route(jev::RouteChoice {
+                    label: "pinned",
+                    model: client.model().to_string(),
+                    note: Some("decision failed"),
+                });
+            }
             client
         }
     }
 }
 
-fn print_route(tiers: &jev::TierModels, choice: &jev::RouteChoice) {
+fn print_route(tiers: &jev::TierModels, choice: &jev::RouteChoice, reused: bool) {
+    if reused {
+        println!(
+            "{}",
+            style(format!(
+                "reused → {} {} (follow-up)",
+                choice.label, choice.model
+            ))
+            .dim()
+        );
+        return;
+    }
     if choice.is_fallback() {
         let line = if tiers.shared_model().is_some() {
             format!(
@@ -1915,6 +1954,12 @@ fn record_latest_memory_message(memory_store: &MemoryStore, conversation: &Conve
     }
 }
 
+/// Ordinary chat may batch reads. Cargo check and test stay ordered: one `run_cargo`
+/// call keeps the whole round serial, and two cargo jobs must not share `target/`.
+fn interactive_batch_hint() -> &'static str {
+    "Batch independent reads and searches in one reply. Wait for results before dependent actions."
+}
+
 /// Inject project documentation and the compact memory index into a user message.
 fn inject_project_context(
     user_message: &str,
@@ -2508,6 +2553,15 @@ async fn handle_compact_command(
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn interactive_chat_does_not_ask_to_batch_cargo_check_and_test() {
+        let hint = interactive_batch_hint();
+        assert!(hint.contains("Batch independent reads and searches"));
+        assert!(hint.contains("Wait for results before dependent actions"));
+        assert!(!hint.contains("cargo check"));
+        assert!(!hint.contains("cargo test"));
+    }
 
     #[test]
     fn context_retry_requires_a_strictly_smaller_wire_request() {
