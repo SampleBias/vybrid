@@ -376,7 +376,10 @@ async fn execute_tool_inner(
                 .await
         }
 
-        "read_project_index" => crate::project_index::read_index(runtime.interactive_chat),
+        // A missing index is answered from memory in every mode. The other
+        // answer names `generate_project_index`, and a headless model follows
+        // it and leaves an `index.md` nobody asked for in the working tree.
+        "read_project_index" => crate::project_index::read_index(true),
 
         "generate_project_index" => {
             let force = args["force"].as_bool().unwrap_or(false);

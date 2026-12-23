@@ -1679,6 +1679,31 @@ fn chat_gets_a_live_index_on_first_lookup_and_contents_when_saving() {
 }
 
 #[test]
+fn headless_run_gets_a_live_index_without_writing_one() {
+    let sandbox = Sandbox::with_crate(false);
+    let provider = Provider::start(
+        vec![
+            Reply::Tool("read_project_index", json!({})),
+            Reply::Text("The entry point is src/lib.rs."),
+        ],
+        vec![],
+    );
+    let output = run(sandbox
+        .command(Some(&provider))
+        .args(["run", "Locate the library using the project index."]));
+
+    assert!(output.status.success());
+    assert!(!sandbox.project.join("index.md").exists());
+    let requests = provider.requests(Agent::Implementer);
+    assert_eq!(requests.len(), 2);
+    let result = last_message(&requests[1]);
+    assert_eq!(result["role"], "tool");
+    let content = result["content"].as_str().unwrap();
+    assert!(content.starts_with("Current project index (in memory only)"));
+    assert!(content.contains("src/lib.rs") && content.contains("Cargo.toml"));
+}
+
+#[test]
 fn interactive_prompt_preserves_skill_metadata_without_loading_the_body() {
     let sandbox = Sandbox::new();
     let dir = sandbox.home.join(".vybrid/skills/example");
