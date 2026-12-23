@@ -1457,10 +1457,11 @@ fn primary_pty_accepts_a_command_and_enter_in_one_write_between_notifications() 
     expect(b"/da");
     master.write_all(b"sh\r").unwrap();
     expect(b"\x1b[?1049h");
-    expect(" ┓┏  ┓   • ┓   ┳┳┓   ┓".as_bytes());
-    expect(" ┃┃┓┏┣┓┏┓┓┏┫   ┃┃┃┏┓┏┣┓   Primary    5/5 online".as_bytes());
-    expect(" ┗┛┗┫┗┛┛ ┗┗┻   ┛ ┗┗ ┛┛┗".as_bytes());
-    expect("    ┛".as_bytes());
+    expect("━┓ ┏━       ━┓       •  ━┓   ┳┳┓   ┓".as_bytes());
+    expect(" ┃ ┃  ━┓ ┏━  ┣━┓ ┏━┓ ┃ ┏━┫   ┃┃┃┏┓┏┣┓   Primary    5/5 online".as_bytes());
+    expect(" ┃ ┃   ┃ ┃   ┃ ┃ ┃   ┃ ┃ ┃   ┛ ┗┗ ┛┛┗".as_bytes());
+    expect(" ┗━┛   ┗━┫   ┗━┛ ┛   ┃ ┗━┛".as_bytes());
+    expect("        ━┛".as_bytes());
     master.write_all(b"q").unwrap();
     expect(b"\x1b[?1049l");
     expect(b"You>");
