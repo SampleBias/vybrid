@@ -733,7 +733,7 @@ fn pinned_turn(runtime: &ToolRuntime) -> bool {
 }
 
 fn turn_tools(runtime: &ToolRuntime) -> &'static [Tool] {
-    let tools = runtime.role.tools();
+    let tools = runtime.role.tools_for_ut(runtime.ut_managed);
     #[cfg(unix)]
     let tools = mesh::tools(tools);
     tools

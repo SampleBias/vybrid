@@ -9,6 +9,14 @@ use std::sync::LazyLock;
 static VERIFIER_TOOLS: LazyLock<Vec<Tool>> =
     LazyLock::new(|| get_tools_for_profile(ToolProfile::Verify));
 
+static UT_IMPLEMENTER_TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+    get_all_tools()
+        .iter()
+        .filter(|tool| tool.function.name != "run_independent_review")
+        .cloned()
+        .collect()
+});
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentRole {
     #[default]
@@ -37,6 +45,16 @@ impl AgentRole {
         match self {
             Self::Implementer => get_all_tools(),
             Self::Verifier => &VERIFIER_TOOLS,
+        }
+    }
+
+    /// Tool schemas offered for a turn. UT-managed implementer turns omit
+    /// `run_independent_review` because the UT lifecycle runs gates and the
+    /// fresh verifier automatically once editing stops.
+    pub fn tools_for_ut(self, ut_managed: bool) -> &'static [Tool] {
+        match (self, ut_managed) {
+            (Self::Implementer, true) => &UT_IMPLEMENTER_TOOLS,
+            _ => self.tools(),
         }
     }
 
@@ -225,6 +243,27 @@ mod tests {
             assert!(AgentRole::Implementer.check_call(mutator, "{}").is_ok());
         }
         assert!(AgentRole::Verifier.tools().len() < AgentRole::Implementer.tools().len());
+    }
+
+    #[test]
+    fn ut_implementer_tools_omit_run_independent_review_only() {
+        let plain: Vec<_> = AgentRole::Implementer
+            .tools_for_ut(false)
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        let ut: Vec<_> = AgentRole::Implementer
+            .tools_for_ut(true)
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        assert!(plain.contains(&"run_independent_review"));
+        assert!(!ut.contains(&"run_independent_review"));
+        assert_eq!(ut.len() + 1, plain.len());
+        assert_eq!(
+            AgentRole::Verifier.tools_for_ut(true).len(),
+            AgentRole::Verifier.tools().len()
+        );
     }
 
     #[test]

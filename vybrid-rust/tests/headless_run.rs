@@ -2164,6 +2164,13 @@ fn run_independent_review_blocks_on_tree_mutation_and_skips_inside_ut() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let implementer = provider.requests(Agent::Implementer);
+    let plain_tools: Vec<_> = implementer[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(plain_tools.contains(&"run_independent_review"));
     let tool_result = last_message(&implementer[2])["content"].as_str().unwrap();
     assert!(
         tool_result.contains("Independent review result: BLOCKED"),
@@ -2202,6 +2209,13 @@ fn run_independent_review_blocks_on_tree_mutation_and_skips_inside_ut() {
         .unwrap();
     assert_eq!(ut_output.status.code(), Some(0));
     let ut_implementer = ut_provider.requests(Agent::Implementer);
+    let ut_tools: Vec<_> = ut_implementer[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(!ut_tools.contains(&"run_independent_review"));
     let defer_msg = last_message(&ut_implementer[2])["content"]
         .as_str()
         .unwrap();
