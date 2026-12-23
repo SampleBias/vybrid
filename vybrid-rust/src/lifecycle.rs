@@ -443,8 +443,10 @@ fn label_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 /// yields a blocked review: a verdict or finding is never guessed.
 ///
 /// `FINDING: none` states that there are no findings. So does a `FINDING:`
-/// line with no value, but only when a SUMMARY line follows it: a reply that
-/// stops at the label may have been cut off before a real finding.
+/// line with no value, but only when the next line with text is another
+/// labelled line and a SUMMARY line follows. Text on the following line may be
+/// the finding itself, and a reply that stops at the label may have been cut
+/// off before one.
 pub fn parse_review(text: &str) -> Review {
     let mut verdict = None;
     let mut findings = Vec::new();
@@ -495,6 +497,10 @@ pub fn parse_review(text: &str) -> Review {
         } else if let Some(value) = label_value(line, "SUMMARY:") {
             summary = value.to_owned();
             open_finding = false;
+        } else if open_finding && !line.trim().is_empty() {
+            return Review::blocked(
+                "the verifier wrote a FINDING line with no value and continued on the next line",
+            );
         }
     }
     if open_finding {
@@ -1647,6 +1653,7 @@ mod tests {
             "VERDICT: PASS\nFINDING: None.\nSUMMARY: ok",
             "VERDICT: PASS\n`FINDING: none`\nSUMMARY: ok",
             "VERDICT: PASS\nFINDING: \nSUMMARY: ok",
+            "VERDICT: PASS\nFINDING:\n\nSUMMARY: ok",
         ] {
             let parsed = parse_review(reply);
             assert_eq!(parsed.verdict, Verdict::Pass, "{reply}");
@@ -1665,6 +1672,8 @@ mod tests {
         for malformed in [
             "VERDICT: PASS\nFINDING:",
             "VERDICT: PASS\nSUMMARY: ok\nFINDING:",
+            "VERDICT: PASS\nFINDING:\nhigh | correctness | a.rs:1 | wrong sum\nSUMMARY: ok",
+            "VERDICT: PASS\nFINDING:\n- the sum in a.rs:1 is wrong\nSUMMARY: ok",
             "VERDICT: PASS\nFINDING: none found\nSUMMARY: ok",
             "VERDICT: PASS\nFINDING: n/a\nSUMMARY: ok",
         ] {
