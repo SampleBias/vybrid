@@ -871,18 +871,26 @@ async fn snapshot_id(root: &Path, tree: &str, nested: &[(String, Snapshot)]) -> 
     Ok(id?.trim().to_owned())
 }
 
-/// Snapshot of `HEAD` (and any nested repositories checked out under it).
-/// Used as the diff baseline when reviewing already-dirty working-tree edits.
-pub async fn head_snapshot(root: &Path) -> Result<Snapshot> {
+/// Outcome of inspecting `HEAD` in a Git work tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadSnapshot {
+    /// `HEAD` points to a commit whose tree was snapshotted.
+    Tree(Snapshot),
+    /// The repository is a valid Git work tree with no commits yet.
+    Unborn,
+}
+
+async fn snapshot_at_rev(root: &Path, rev: &str) -> Result<Snapshot> {
     let top = PathBuf::from(
         git(root, &["rev-parse", "--show-toplevel"], None)
             .await
             .context("not a git work tree")?
             .trim(),
     );
-    let tree = git(&top, &["rev-parse", "--verify", "HEAD^{tree}"], None)
+    let tree_spec = format!("{rev}^{{tree}}");
+    let tree = git(&top, &["rev-parse", "--verify", &tree_spec], None)
         .await
-        .context("HEAD has no commit tree")?
+        .with_context(|| format!("{rev} has no commit tree"))?
         .trim()
         .to_owned();
     let entries = git(&top, &["ls-tree", "-r", "-z", &tree], None).await?;
@@ -891,12 +899,16 @@ pub async fn head_snapshot(root: &Path) -> Result<Snapshot> {
         if !entry.starts_with("160000 ") {
             continue;
         }
-        let Some((_, path)) = entry.split_once('\t') else {
+        // Format: `160000 commit <sha>\t<path>`.
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let Some(commit_sha) = meta.split_whitespace().nth(2) else {
             continue;
         };
         let directory = top.join(path);
         if directory.join(".git").exists() {
-            if let Ok(inner) = Box::pin(head_snapshot(&directory)).await {
+            if let Ok(inner) = Box::pin(snapshot_at_rev(&directory, commit_sha)).await {
                 nested.push((path.to_owned(), inner));
             }
         }
@@ -908,6 +920,33 @@ pub async fn head_snapshot(root: &Path) -> Result<Snapshot> {
         tree,
         nested,
     })
+}
+
+/// Snapshot of `HEAD` (and any nested repositories at their recorded gitlink SHAs).
+/// Used as the diff baseline when reviewing uncommitted working-tree edits.
+pub async fn head_snapshot(root: &Path) -> Result<Snapshot> {
+    snapshot_at_rev(root, "HEAD").await
+}
+
+/// Snapshot `HEAD`, distinguishing an unborn branch from genuine Git errors.
+pub async fn head_snapshot_or_unborn(root: &Path) -> Result<HeadSnapshot> {
+    let top = PathBuf::from(
+        git(root, &["rev-parse", "--show-toplevel"], None)
+            .await
+            .context("not a git work tree")?
+            .trim(),
+    );
+    if git(&top, &["rev-parse", "--verify", "--quiet", "HEAD"], None)
+        .await
+        .is_ok()
+    {
+        return Ok(HeadSnapshot::Tree(snapshot_at_rev(&top, "HEAD").await?));
+    }
+    // An unborn branch has a valid symbolic HEAD ref pointing to a branch with no commits.
+    git(&top, &["symbolic-ref", "--quiet", "HEAD"], None)
+        .await
+        .context("HEAD could not be resolved")?;
+    Ok(HeadSnapshot::Unborn)
 }
 
 /// Empty-tree snapshot for a Git repository with no commits yet.
@@ -1340,19 +1379,71 @@ pub fn gate_failure_note(gates: &[GateResult]) -> Option<String> {
 /// Strip markdown fenced code blocks so code samples cannot trigger prose checks.
 fn prose_outside_code_fences(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut in_fence = false;
+    let mut active_fence: Option<(u8, usize)> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
+        let fence = trimmed
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|&b| b == b'`' || b == b'~')
+            .and_then(|ch| {
+                let count = trimmed.bytes().take_while(|&b| b == ch).count();
+                (count >= 3).then_some((ch, count))
+            });
+        if let Some((ch, count)) = fence {
+            match active_fence {
+                None => {
+                    active_fence = Some((ch, count));
+                    continue;
+                }
+                Some((open_ch, open_count))
+                    if ch == open_ch
+                        && count >= open_count
+                        && trimmed[count..].trim().is_empty() =>
+                {
+                    active_fence = None;
+                    continue;
+                }
+                Some(_) => {}
+            }
         }
-        if !in_fence {
+        if active_fence.is_none() {
             out.push_str(line);
             out.push('\n');
         }
     }
     out
+}
+
+/// Split prose into sentence/line clauses without splitting dotted tokens such as `v0.2`.
+fn split_prose_clauses(prose: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let bytes = prose.as_bytes();
+    let mut start = 0;
+    for (idx, ch) in prose.char_indices() {
+        let boundary = match ch {
+            '\n' | ';' | '!' | '?' => true,
+            '.' => {
+                let prev_alnum = idx > 0 && bytes[idx - 1].is_ascii_alphanumeric();
+                let next_alnum = bytes
+                    .get(idx + 1)
+                    .is_some_and(|b| b.is_ascii_alphanumeric());
+                !(prev_alnum && next_alnum)
+            }
+            _ => false,
+        };
+        if boundary {
+            if start < idx {
+                clauses.push(&prose[start..idx]);
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < prose.len() {
+        clauses.push(&prose[start..]);
+    }
+    clauses
 }
 
 fn normalize_clause(clause: &str) -> String {
@@ -1412,6 +1503,8 @@ pub fn indicates_pending_review(text: &str) -> bool {
     const PENDING_MARKERS: &[&str] = &[
         "pending",
         "awaiting",
+        "waiting for",
+        "waiting on",
         "outstanding",
         "unverified",
         "remains blocked",
@@ -1420,10 +1513,18 @@ pub fn indicates_pending_review(text: &str) -> bool {
         "is blocked",
         "still blocked",
         "not run",
+        "not been run",
+        "not yet been run",
+        "yet to be run",
         "not performed",
+        "not been performed",
+        "not yet been performed",
+        "yet to be performed",
         "not completed",
+        "not been completed",
         "not yet",
         "not started",
+        "not been started",
         "was not started",
         "cannot be started",
         "could not be started",
@@ -1434,7 +1535,7 @@ pub fn indicates_pending_review(text: &str) -> bool {
     ];
 
     let prose = prose_outside_code_fences(text);
-    for clause in prose.split(['\n', '.', ';', '!', '?']) {
+    for clause in split_prose_clauses(&prose) {
         let norm = normalize_clause(clause);
         if norm.is_empty() {
             continue;
@@ -2037,6 +2138,9 @@ mod tests {
             "Independent review could not be started on this host.",
             "Self-review only; VERS independent review remains blocked.",
             "VERS verification: not performed.",
+            "VERS v0.2 review is pending.",
+            "Independent review has not been run yet.",
+            "Independent verification has not been performed.",
         ] {
             assert!(indicates_pending_review(pending), "should match: {pending}");
         }
@@ -2049,6 +2153,7 @@ mod tests {
             "Added a pending_review boolean field to Order.",
             "The verifier is spending tokens on reading files.",
             "```rust\n// VERS independent review is pending\nlet x = 1;\n```\nAll tests passed.",
+            "```markdown\n~~~\nVERS independent review is pending.\n```\nAll tests passed.",
         ] {
             assert!(
                 !indicates_pending_review(not_pending),
@@ -2070,6 +2175,10 @@ mod tests {
             .unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
         assert!(head_snapshot(&root).await.is_err());
+        assert_eq!(
+            head_snapshot_or_unborn(&root).await.unwrap(),
+            HeadSnapshot::Unborn
+        );
         let empty = empty_snapshot(&root).await.unwrap();
         assert!(empty.is_empty());
 
@@ -2078,6 +2187,10 @@ mod tests {
             .await
             .unwrap();
         let head = head_snapshot(&root).await.unwrap();
+        assert_eq!(
+            head_snapshot_or_unborn(&root).await.unwrap(),
+            HeadSnapshot::Tree(head.clone())
+        );
         let clean = snapshot(&root).await.unwrap();
         assert_eq!(head, clean);
 

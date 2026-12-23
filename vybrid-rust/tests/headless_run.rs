@@ -1946,10 +1946,81 @@ fn interactive_pending_review_launches_fresh_verifier_automatically() {
     );
 
     // Turn 1 auto-pending (1) + Turn 2 explicit tool review (1); no duplicate post-turn run on Turn 2.
-    assert_eq!(provider.requests(Agent::Verifier).len(), 2);
+    let verifier_requests = provider.requests(Agent::Verifier);
+    assert_eq!(verifier_requests.len(), 2);
+    // Regression check for Finding 1: Turn 2 verifier must receive the full S0->S2 diff
+    // (including Turn 1's clamp_percent implementation) and Turn 1's original requirements.
+    let turn2_verifier_prompt = verifier_requests[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        turn2_verifier_prompt.contains("Original user request:\nAdd clamp_percent."),
+        "{turn2_verifier_prompt}"
+    );
+    assert!(
+        turn2_verifier_prompt.contains("Follow-up user request:\nAddress the review finding."),
+        "{turn2_verifier_prompt}"
+    );
+    assert!(
+        turn2_verifier_prompt.contains("+pub fn clamp_percent"),
+        "Turn 2 diff lost Turn 1 edits: {turn2_verifier_prompt}"
+    );
     assert!(
         !stdout.lines().any(|line| line.starts_with("gates:")),
         "gates should not re-run redundantly after tool review passed: {stdout}"
+    );
+}
+
+#[test]
+fn blocked_verifier_retries_next_turn_and_new_clears_stale_review_prompt() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            // Turn 1: edit and trigger pending review -> verifier returns malformed reply (BLOCKED).
+            write_lib(fixed_lib()),
+            Reply::Text("Added clamp_percent. VERS v0.2 review is pending."),
+            // Turn 2: no edits, still pending -> verifier must retry instead of skipping as AlreadyReviewed.
+            Reply::Text("Independent review has not been run yet."),
+        ],
+        vec![
+            Reply::Text("Unstructured malformed reply with no verdict line."),
+            Reply::Text("VERDICT: PASS\nFINDING: none\nSUMMARY: Verified on retry."),
+            Reply::Text("VERDICT: PASS\nFINDING: none\nSUMMARY: Manual review after /new."),
+        ],
+    );
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Implement secret invoice rounding.\nRetry the pending review.\n/new\n/review\n",
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Lifecycle: BLOCKED (not scored, 0 repair turn(s))"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Lifecycle: ACCEPT (score 100, 0 repair turn(s))"),
+        "{stdout}"
+    );
+
+    let verifier_requests = provider.requests(Agent::Verifier);
+    assert_eq!(verifier_requests.len(), 3);
+    // Verifier #2 retried on the unchanged tree after Verifier #1 ended BLOCKED.
+    let retry_prompt = verifier_requests[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        retry_prompt.contains("Implement secret invoice rounding."),
+        "{retry_prompt}"
+    );
+    // Verifier #3 ran via `/review` after `/new`: must NOT leak Turn 1's stale prompt.
+    let manual_prompt = verifier_requests[2]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !manual_prompt.contains("Implement secret invoice rounding."),
+        "stale prompt leaked across /new: {manual_prompt}"
     );
 }
 

@@ -494,6 +494,9 @@ pub(crate) async fn post_turn_checks(
     };
 
     if let (Some(trigger), Some(review_ctx)) = (trigger, ctx.tool_runtime.review.clone()) {
+        if review_ctx.should_skip_auto_review(&root).await {
+            return;
+        }
         let reason = if matches!(trigger, crate::tools::review::ReviewTrigger::AutoPending) {
             "pending independent review detected; launching fresh verifier subagent"
         } else {

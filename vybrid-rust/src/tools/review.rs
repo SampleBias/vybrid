@@ -2,8 +2,8 @@
 //! pending-review recovery, and interactive `/review`.
 
 use crate::lifecycle::{
-    self, Assessment, Decision, Gate, GateResult, GateStatus, LifecycleReport, ReviewRecord,
-    Settings, Snapshot, State, VerifierJob,
+    self, Assessment, Decision, Gate, GateResult, GateStatus, HeadSnapshot, LifecycleReport,
+    ReviewRecord, Settings, Snapshot, State, Verdict, VerifierJob,
 };
 use crate::tools::output::ToolOutputStore;
 use crate::ui;
@@ -14,6 +14,7 @@ use std::time::Duration;
 
 const VERIFIER_MAX_ROUNDS: u32 = 16;
 const GATE_PASSES: u32 = 2;
+const DEFAULT_REVIEW_REQUIREMENTS: &str = "Review the uncommitted changes for correctness, Rust safety, tests, maintainability, security, and reliability.";
 
 /// Why an independent review subagent was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,19 +36,43 @@ pub enum SubagentReviewOutcome {
     Reviewed(Box<LifecycleReport>),
     /// Working tree matches baseline and HEAD; nothing to review.
     NoChanges,
-    /// This exact candidate tree was already reviewed in the current turn.
+    /// This exact candidate tree already received a verdict (or was attempted in this turn).
     AlreadyReviewed(String),
+}
+
+#[derive(Clone)]
+struct ActiveCycle {
+    /// Snapshot captured before the first unaccepted edit in this review cycle.
+    baseline: Snapshot,
+    /// First user prompt that opened the unaccepted edits.
+    initial_task: String,
+    /// Outer `HEAD` tree ID when the cycle started, to detect external commits.
+    head_id: Option<String>,
 }
 
 #[derive(Default)]
 struct TurnReviewState {
     implementer_model: String,
-    user_task: String,
-    baseline: Option<Snapshot>,
+    latest_task: String,
+    active_cycle: Option<ActiveCycle>,
     passed_gates: Option<(String, Vec<GateResult>)>,
-    last_reviewed_tree: Option<String>,
+    /// Tree ID whose verifier completed with a non-blocked verdict (`PASS` or `FAIL`).
+    last_completed_tree: Option<String>,
+    /// Tree ID already attempted in the current turn (prevents same-turn duplicate runs).
+    turn_attempted_tree: Option<String>,
     tool_calls: u32,
     verifier_tokens: u64,
+}
+
+struct VerifierRequest<'a> {
+    root: &'a Path,
+    implementer_model: &'a str,
+    baseline: &'a Snapshot,
+    candidate: &'a Snapshot,
+    gates: &'a [GateResult],
+    requirements: &'a str,
+    evidence_dir: &'a Path,
+    show_spinner: bool,
 }
 
 /// Shared review configuration and per-turn state attached to `ToolRuntime`.
@@ -73,13 +98,18 @@ impl ReviewContext {
         }
     }
 
-    /// Snapshot the working tree before a turn starts so diffs isolate this turn's edits.
+    /// Snapshot the working tree before a turn starts while preserving an
+    /// active unaccepted baseline and initial prompt across repair turns.
     pub async fn begin_turn(&self, root: &Path, user_task: &str) {
-        let baseline = lifecycle::snapshot(root).await.ok();
+        let current = lifecycle::snapshot(root).await.ok();
+        let head_id = lifecycle::head_snapshot(root).await.ok().map(|s| s.id);
+        let task = user_task.trim().to_owned();
         let mut state = self.lock_state();
-        state.user_task = user_task.trim().to_owned();
+        state.latest_task = task.clone();
         state.tool_calls = 0;
-        if let Some(ref snap) = baseline {
+        state.turn_attempted_tree = None;
+
+        if let Some(ref snap) = current {
             if state
                 .passed_gates
                 .as_ref()
@@ -88,14 +118,25 @@ impl ReviewContext {
                 state.passed_gates = None;
             }
             if state
-                .last_reviewed_tree
+                .last_completed_tree
                 .as_deref()
                 .is_some_and(|id| id != snap.id)
             {
-                state.last_reviewed_tree = None;
+                state.last_completed_tree = None;
             }
         }
-        state.baseline = baseline;
+
+        let keep_cycle = match (&state.active_cycle, &current) {
+            (Some(cycle), Some(curr)) => curr != &cycle.baseline && cycle.head_id == head_id,
+            _ => false,
+        };
+        if !keep_cycle {
+            state.active_cycle = current.map(|baseline| ActiveCycle {
+                baseline,
+                initial_task: task,
+                head_id,
+            });
+        }
     }
 
     pub fn set_implementer_model(&self, model: &str) {
@@ -105,9 +146,11 @@ impl ReviewContext {
 
     pub fn clear_directory_state(&self) {
         let mut state = self.lock_state();
-        state.baseline = None;
+        state.latest_task.clear();
+        state.active_cycle = None;
         state.passed_gates = None;
-        state.last_reviewed_tree = None;
+        state.last_completed_tree = None;
+        state.turn_attempted_tree = None;
         state.tool_calls = 0;
     }
 
@@ -131,6 +174,17 @@ impl ReviewContext {
             .passed_gates
             .as_ref()
             .is_some_and(|(id, _)| id == &current.id)
+    }
+
+    /// Whether automatic post-turn review would skip the current tree because
+    /// it already has a completed verdict or was attempted in this turn.
+    pub async fn should_skip_auto_review(&self, root: &Path) -> bool {
+        let Ok(current) = lifecycle::snapshot(root).await else {
+            return false;
+        };
+        let state = self.lock_state();
+        state.last_completed_tree.as_deref() == Some(current.id.as_str())
+            || state.turn_attempted_tree.as_deref() == Some(current.id.as_str())
     }
 
     /// Tool entry point for `run_independent_review`.
@@ -174,14 +228,22 @@ impl ReviewContext {
             .evidence_root
             .join(format!("review-{}", uuid::Uuid::new_v4()));
 
-        let (turn_baseline, user_task, implementer_model, cached_gates, last_reviewed) = {
+        let (
+            active_cycle,
+            latest_task,
+            implementer_model,
+            cached_gates,
+            last_completed,
+            turn_attempted,
+        ) = {
             let state = self.lock_state();
             (
-                state.baseline.clone(),
-                state.user_task.clone(),
+                state.active_cycle.clone(),
+                state.latest_task.clone(),
                 state.implementer_model.clone(),
                 state.passed_gates.clone(),
-                state.last_reviewed_tree.clone(),
+                state.last_completed_tree.clone(),
+                state.turn_attempted_tree.clone(),
             )
         };
 
@@ -204,7 +266,8 @@ impl ReviewContext {
         if matches!(
             trigger,
             ReviewTrigger::AutoPending | ReviewTrigger::AutoAlways
-        ) && last_reviewed.as_deref() == Some(initial.id.as_str())
+        ) && (last_completed.as_deref() == Some(initial.id.as_str())
+            || turn_attempted.as_deref() == Some(initial.id.as_str()))
         {
             return SubagentReviewOutcome::AlreadyReviewed(initial.id);
         }
@@ -212,15 +275,27 @@ impl ReviewContext {
         let effective_baseline = if trigger == ReviewTrigger::Manual {
             None
         } else {
-            turn_baseline.as_ref()
+            active_cycle.as_ref().map(|cycle| &cycle.baseline)
         };
         let baseline = match resolve_baseline(root, effective_baseline, &initial).await {
-            BaselineResolution::Baseline(base) => base,
-            BaselineResolution::NoChanges => return SubagentReviewOutcome::NoChanges,
+            Ok(BaselineResolution::Baseline(base)) => base,
+            Ok(BaselineResolution::NoChanges) => return SubagentReviewOutcome::NoChanges,
+            Err(error) => {
+                let reason = format!("the baseline for review could not be identified: {error:#}");
+                return SubagentReviewOutcome::Reviewed(Box::new(blocked_report(
+                    &evidence_dir,
+                    None,
+                    Some(initial.id),
+                    Vec::new(),
+                    None,
+                    vec![reason],
+                )));
+            }
         };
 
+        let show_spinner = !matches!(trigger, ReviewTrigger::Tool { .. });
         let (candidate, gates, mut blockers) =
-            evaluate_gates(root, store, &initial, cached_gates.as_ref()).await;
+            evaluate_gates(root, store, &initial, cached_gates.as_ref(), show_spinner).await;
 
         let gates_pass =
             !gates.is_empty() && gates.iter().all(|gate| gate.status == GateStatus::Pass);
@@ -233,17 +308,22 @@ impl ReviewContext {
 
         let mut review = None;
         if let (true, true, Some(tree)) = (blockers.is_empty(), gates_pass, &candidate) {
-            let combined = build_requirements(&user_task, requirements, trigger);
+            let initial_task = active_cycle
+                .as_ref()
+                .map(|cycle| cycle.initial_task.as_str())
+                .unwrap_or("");
+            let combined = build_requirements(initial_task, &latest_task, requirements, trigger);
             let record = self
-                .spawn_verifier(
+                .spawn_verifier(VerifierRequest {
                     root,
-                    &implementer_model,
-                    &baseline,
-                    tree,
-                    &gates,
-                    &combined,
-                    &evidence_dir,
-                )
+                    implementer_model: &implementer_model,
+                    baseline: &baseline,
+                    candidate: tree,
+                    gates: &gates,
+                    requirements: &combined,
+                    evidence_dir: &evidence_dir,
+                    show_spinner,
+                })
                 .await;
             match lifecycle::snapshot(root).await {
                 Ok(after) if after == *tree => {}
@@ -257,8 +337,9 @@ impl ReviewContext {
             }
             let mut state = self.lock_state();
             state.verifier_tokens += record.tokens;
-            if blockers.is_empty() {
-                state.last_reviewed_tree = Some(tree.id.clone());
+            state.turn_attempted_tree = Some(tree.id.clone());
+            if blockers.is_empty() && record.review.verdict != Verdict::Blocked {
+                state.last_completed_tree = Some(tree.id.clone());
             }
             review = Some(record);
         }
@@ -268,6 +349,10 @@ impl ReviewContext {
             review.as_ref().map(|record| &record.review),
             &blockers,
         );
+        if assessment.decision == Decision::Accept {
+            let mut state = self.lock_state();
+            state.active_cycle = None;
+        }
         let state = match assessment.decision {
             Decision::Accept => State::ReadyForHumanTesting,
             Decision::Reject => State::Repair,
@@ -294,21 +379,14 @@ impl ReviewContext {
         SubagentReviewOutcome::Reviewed(Box::new(report))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn spawn_verifier(
-        &self,
-        root: &Path,
-        implementer_model: &str,
-        baseline: &Snapshot,
-        candidate: &Snapshot,
-        gates: &[GateResult],
-        requirements: &str,
-        evidence_dir: &Path,
-    ) -> ReviewRecord {
-        let model = self.verifier_model.as_deref().unwrap_or(implementer_model);
+    async fn spawn_verifier(&self, request: VerifierRequest<'_>) -> ReviewRecord {
+        let model = self
+            .verifier_model
+            .as_deref()
+            .unwrap_or(request.implementer_model);
         let not_started =
-            |reason: String| ReviewRecord::not_started(reason, implementer_model, model);
-        let diff = match lifecycle::diff(baseline, candidate).await {
+            |reason: String| ReviewRecord::not_started(reason, request.implementer_model, model);
+        let diff = match lifecycle::diff(request.baseline, request.candidate).await {
             Ok(diff) => diff,
             Err(error) => {
                 return not_started(format!(
@@ -324,30 +402,36 @@ impl ReviewContext {
                 ))
             }
         };
-        let context = lifecycle::review_context(baseline, candidate).await.ok();
+        let context = lifecycle::review_context(request.baseline, request.candidate)
+            .await
+            .ok();
         let prompt = lifecycle::verifier_prompt(
-            root,
-            requirements,
-            &baseline.id,
-            &candidate.id,
-            gates,
+            request.root,
+            request.requirements,
+            &request.baseline.id,
+            &request.candidate.id,
+            request.gates,
             context.as_deref(),
             &diff,
         );
-        let mut spinner = ui::SpinnerGuard::status("verifier");
+        let mut spinner = request
+            .show_spinner
+            .then(|| ui::SpinnerGuard::status("verifier"));
         let job = VerifierJob {
             program: &program,
-            root,
+            root: request.root,
             prompt: &prompt,
             model,
-            implementer_model,
+            implementer_model: request.implementer_model,
             max_rounds: VERIFIER_MAX_ROUNDS,
-            evidence_dir,
+            evidence_dir: request.evidence_dir,
             label: "verifier-0",
             timeout: self.verifier_timeout,
         };
         let record = lifecycle::run_verifier(job).await;
-        spinner.finish().await;
+        if let Some(ref mut guard) = spinner {
+            guard.finish().await;
+        }
         record
     }
 }
@@ -359,22 +443,21 @@ enum BaselineResolution {
 
 async fn resolve_baseline(
     root: &Path,
-    turn_baseline: Option<&Snapshot>,
+    cycle_baseline: Option<&Snapshot>,
     current: &Snapshot,
-) -> BaselineResolution {
-    if let Some(base) = turn_baseline {
+) -> Result<BaselineResolution> {
+    if let Some(base) = cycle_baseline {
         if base != current {
-            return BaselineResolution::Baseline(base.clone());
+            return Ok(BaselineResolution::Baseline(base.clone()));
         }
     }
-    match lifecycle::head_snapshot(root).await {
-        Ok(head) if head != *current => BaselineResolution::Baseline(head),
-        Ok(_) => BaselineResolution::NoChanges,
-        Err(_) if !current.is_empty() => match lifecycle::empty_snapshot(root).await {
-            Ok(empty) => BaselineResolution::Baseline(empty),
-            Err(_) => BaselineResolution::NoChanges,
-        },
-        Err(_) => BaselineResolution::NoChanges,
+    match lifecycle::head_snapshot_or_unborn(root).await? {
+        HeadSnapshot::Tree(head) if head != *current => Ok(BaselineResolution::Baseline(head)),
+        HeadSnapshot::Tree(_) => Ok(BaselineResolution::NoChanges),
+        HeadSnapshot::Unborn if !current.is_empty() => Ok(BaselineResolution::Baseline(
+            lifecycle::empty_snapshot(root).await?,
+        )),
+        HeadSnapshot::Unborn => Ok(BaselineResolution::NoChanges),
     }
 }
 
@@ -383,6 +466,7 @@ async fn evaluate_gates(
     store: &ToolOutputStore,
     initial: &Snapshot,
     cached_gates: Option<&(String, Vec<GateResult>)>,
+    show_spinner: bool,
 ) -> (Option<Snapshot>, Vec<GateResult>, Vec<String>) {
     if let Some((tree_id, gates)) = cached_gates {
         if tree_id == &initial.id {
@@ -399,9 +483,11 @@ async fn evaluate_gates(
         } else {
             lifecycle::snapshot(root).await
         };
-        let mut spinner = ui::SpinnerGuard::status("gates");
+        let mut spinner = show_spinner.then(|| ui::SpinnerGuard::status("gates"));
         gates = lifecycle::run_gates(root, &Gate::ALL, store).await;
-        spinner.finish().await;
+        if let Some(ref mut guard) = spinner {
+            guard.finish().await;
+        }
         let failed = gates.iter().any(|gate| gate.status == GateStatus::Fail);
         match (before, lifecycle::snapshot(root).await) {
             (Ok(before), Ok(after)) if before == after || failed => {
@@ -425,18 +511,51 @@ async fn evaluate_gates(
     (candidate, gates, blockers)
 }
 
-fn build_requirements(user_task: &str, explicit: &str, trigger: ReviewTrigger<'_>) -> String {
-    let user_task = user_task.trim();
+fn push_unique_section(parts: &mut Vec<String>, label: &str, text: &str, seen: &mut Vec<String>) {
+    let text = text.trim();
+    if text.is_empty()
+        || seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(text))
+    {
+        return;
+    }
+    seen.push(text.to_owned());
+    if label.is_empty() {
+        parts.push(text.to_owned());
+    } else {
+        parts.push(format!("{label}:\n{text}"));
+    }
+}
+
+fn build_requirements(
+    initial_task: &str,
+    latest_task: &str,
+    explicit: &str,
+    trigger: ReviewTrigger<'_>,
+) -> String {
+    let initial_task = initial_task.trim();
+    let latest_task = latest_task.trim();
     let explicit = explicit.trim();
     let mut parts = Vec::new();
+    let mut seen = Vec::new();
     match trigger {
         ReviewTrigger::Tool { focus } => {
-            if !user_task.is_empty() && !user_task.eq_ignore_ascii_case(explicit) {
-                parts.push(format!("Original user request:\n{user_task}"));
-                parts.push(format!("Review requirements:\n{explicit}"));
-            } else {
-                parts.push(explicit.to_owned());
+            if !initial_task.is_empty() && !initial_task.eq_ignore_ascii_case(explicit) {
+                push_unique_section(&mut parts, "Original user request", initial_task, &mut seen);
             }
+            if !latest_task.is_empty()
+                && !latest_task.eq_ignore_ascii_case(initial_task)
+                && !latest_task.eq_ignore_ascii_case(explicit)
+            {
+                push_unique_section(&mut parts, "Follow-up user request", latest_task, &mut seen);
+            }
+            let req_label = if parts.is_empty() {
+                ""
+            } else {
+                "Review requirements"
+            };
+            push_unique_section(&mut parts, req_label, explicit, &mut seen);
             if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
                 parts.push(format!("Focus areas:\n{focus}"));
             }
@@ -444,25 +563,24 @@ fn build_requirements(user_task: &str, explicit: &str, trigger: ReviewTrigger<'_
         ReviewTrigger::Manual => {
             if !explicit.is_empty() {
                 parts.push(explicit.to_owned());
-            } else if !user_task.is_empty() {
-                parts.push(user_task.to_owned());
             } else {
-                parts.push(
-                    "Review the uncommitted changes for correctness, Rust safety, tests, maintainability, security, and reliability."
-                        .to_owned(),
-                );
+                push_unique_section(&mut parts, "Original user request", initial_task, &mut seen);
+                push_unique_section(&mut parts, "Follow-up user request", latest_task, &mut seen);
+                if parts.is_empty() {
+                    parts.push(DEFAULT_REVIEW_REQUIREMENTS.to_owned());
+                } else if parts.len() == 1 {
+                    parts[0] = seen[0].clone();
+                }
             }
         }
         ReviewTrigger::AutoPending | ReviewTrigger::AutoAlways => {
-            if !user_task.is_empty() {
-                parts.push(user_task.to_owned());
-            } else if !explicit.is_empty() {
-                parts.push(explicit.to_owned());
-            } else {
-                parts.push(
-                    "Review the uncommitted changes for correctness, Rust safety, tests, maintainability, security, and reliability."
-                        .to_owned(),
-                );
+            push_unique_section(&mut parts, "Original user request", initial_task, &mut seen);
+            push_unique_section(&mut parts, "Follow-up user request", latest_task, &mut seen);
+            push_unique_section(&mut parts, "Review requirements", explicit, &mut seen);
+            if parts.is_empty() {
+                parts.push(DEFAULT_REVIEW_REQUIREMENTS.to_owned());
+            } else if parts.len() == 1 {
+                parts[0] = seen[0].clone();
             }
         }
     }
@@ -503,7 +621,7 @@ fn blocked_report(
 fn format_tool_outcome(outcome: &SubagentReviewOutcome) -> String {
     match outcome {
         SubagentReviewOutcome::NoChanges => {
-            "Independent review skipped: no uncommitted changes were found relative to the turn baseline or HEAD."
+            "Independent review skipped: no uncommitted changes were found relative to the baseline or HEAD."
                 .to_owned()
         }
         SubagentReviewOutcome::AlreadyReviewed(tree) => {
@@ -577,24 +695,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_requirements_preserves_user_request_and_focus() {
+    fn build_requirements_preserves_initial_followup_and_focus() {
         let combined = build_requirements(
             "Keep Column<T> usable without Display",
+            "Fix the review finding",
             "Verify trait bounds only apply to render",
             ReviewTrigger::Tool {
                 focus: Some("src/column.rs"),
             },
         );
         assert!(combined.contains("Original user request:\nKeep Column<T> usable without Display"));
+        assert!(combined.contains("Follow-up user request:\nFix the review finding"));
         assert!(combined.contains("Review requirements:\nVerify trait bounds only apply to render"));
         assert!(combined.contains("Focus areas:\nsrc/column.rs"));
 
         let same = build_requirements(
             "Fix parser",
+            "Fix parser",
             "fix parser",
             ReviewTrigger::Tool { focus: None },
         );
         assert_eq!(same, "fix parser");
+
+        let manual_default = build_requirements("", "", "", ReviewTrigger::Manual);
+        assert_eq!(manual_default, DEFAULT_REVIEW_REQUIREMENTS);
     }
 
     #[tokio::test]
@@ -633,6 +757,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn begin_turn_preserves_unaccepted_baseline_and_clear_resets_task() {
+        let root =
+            std::env::temp_dir().join(format!("vybrid-review-cycle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        lifecycle::git(&root, &["init", "-q"], None).await.unwrap();
+        lifecycle::git(&root, &["config", "user.email", "t@example.com"], None)
+            .await
+            .unwrap();
+        lifecycle::git(&root, &["config", "user.name", "Test"], None)
+            .await
+            .unwrap();
+        std::fs::write(root.join("a.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn b() -> u32 { 1 }\n").unwrap();
+        lifecycle::git(&root, &["add", "-A"], None).await.unwrap();
+        lifecycle::git(&root, &["commit", "-q", "-m", "init"], None)
+            .await
+            .unwrap();
+
+        let s0 = lifecycle::snapshot(&root).await.unwrap();
+        let ctx = ReviewContext::new(root.join("evidence"), "m/1".into(), &Settings::default());
+        ctx.begin_turn(&root, "Implement feature across a.rs and b.rs")
+            .await;
+
+        // Turn 1 edits both files.
+        std::fs::write(root.join("a.rs"), "pub fn a() -> u32 { 2 }\n").unwrap();
+        std::fs::write(root.join("b.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+
+        // Turn 2 starts on dirty tree after rejection: baseline S0 and Turn 1 prompt must persist.
+        ctx.begin_turn(&root, "Fix only b.rs").await;
+        std::fs::write(root.join("b.rs"), "pub fn b() -> u32 { 3 }\n").unwrap();
+        let s2 = lifecycle::snapshot(&root).await.unwrap();
+        {
+            let state = ctx.lock_state();
+            let cycle = state.active_cycle.as_ref().expect("active cycle preserved");
+            assert_eq!(cycle.baseline, s0);
+            assert_eq!(cycle.initial_task, "Implement feature across a.rs and b.rs");
+            assert_eq!(state.latest_task, "Fix only b.rs");
+        }
+        let saved_base = ctx
+            .lock_state()
+            .active_cycle
+            .as_ref()
+            .map(|c| c.baseline.clone());
+        let BaselineResolution::Baseline(base) = resolve_baseline(&root, saved_base.as_ref(), &s2)
+            .await
+            .unwrap()
+        else {
+            panic!("expected S0 baseline");
+        };
+        assert_eq!(base, s0);
+        let patch = lifecycle::diff(&base, &s2).await.unwrap();
+        assert!(patch.contains("a.rs"), "{patch}");
+        assert!(patch.contains("b.rs"), "{patch}");
+
+        // Clearing directory/conversation state removes stale task and cycle completely.
+        ctx.clear_directory_state();
+        {
+            let state = ctx.lock_state();
+            assert!(state.active_cycle.is_none());
+            assert!(state.latest_task.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn resolve_baseline_uses_head_when_turn_made_no_new_edits() {
         let root =
             std::env::temp_dir().join(format!("vybrid-review-base-{}", uuid::Uuid::new_v4()));
@@ -652,14 +841,14 @@ mod tests {
 
         let clean = lifecycle::snapshot(&root).await.unwrap();
         assert!(matches!(
-            resolve_baseline(&root, Some(&clean), &clean).await,
+            resolve_baseline(&root, Some(&clean), &clean).await.unwrap(),
             BaselineResolution::NoChanges
         ));
 
         std::fs::write(root.join("a.rs"), "pub fn f() -> u32 { 2 }\n").unwrap();
         let dirty = lifecycle::snapshot(&root).await.unwrap();
         let BaselineResolution::Baseline(base) =
-            resolve_baseline(&root, Some(&dirty), &dirty).await
+            resolve_baseline(&root, Some(&dirty), &dirty).await.unwrap()
         else {
             panic!("expected HEAD baseline for already-dirty working tree");
         };
