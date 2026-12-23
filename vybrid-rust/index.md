@@ -21,6 +21,7 @@ Paths are relative to `vybrid-rust/`.
 ## Tools and context
 
 - Schemas and dispatch — `src/tools/definitions.rs`, `src/tools/executor.rs`
+- Independent review subagent — `src/tools/review.rs`
 - Rust Analyzer — `src/lsp.rs`
 - History and memory — `src/conversation.rs`, `src/compaction.rs`, `src/memory.rs`
 - Skill discovery — `src/skills.rs`

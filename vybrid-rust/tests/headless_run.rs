@@ -343,6 +343,7 @@ impl Sandbox {
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("GROQ_API_KEY")
             .env_remove("VYBRID_GATES")
+            .env_remove("VYBRID_AUTO_REVIEW")
             .env_remove("VYBRID_VERIFIER_MODEL")
             .env_remove("VYBRID_UT_MAX_REPAIRS")
             .env_remove("VYBRID_VERIFIER_TIMEOUT_SECS")
@@ -1396,11 +1397,11 @@ fn interactive_prompt_keeps_all_tools_and_loads_guidance_only_on_request() {
     );
     let schemas = first["tools"].to_string();
     assert!(
-        schemas.len() < 7_500,
+        schemas.len() < 7_750,
         "tool schemas grew to {} bytes",
         schemas.len()
     );
-    assert_eq!(tool_names(first).len(), 21);
+    assert_eq!(tool_names(first).len(), 22);
     let required = |name: &str| {
         first["tools"]
             .as_array()
@@ -1863,4 +1864,350 @@ fn the_interactive_session_gates_edits_and_runs_the_ut_command() {
     assert!(next_turn.contains("cargo fmt --all --check"));
     assert!(next_turn.contains("[Vybrid lifecycle: implement]"));
     assert_eq!(provider.requests(Agent::Verifier).len(), 1);
+}
+
+#[test]
+fn run_independent_review_tool_spawns_fresh_verifier_and_counts_tokens() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            write_lib(fixed_lib()),
+            Reply::Tool(
+                "run_independent_review",
+                json!({
+                    "requirements": "Clamp values to 0..=100",
+                    "focus": "src/lib.rs"
+                }),
+            ),
+            Reply::Text("Implemented and independently verified."),
+        ],
+        vec![Reply::Text(
+            "VERDICT: PASS\nFINDING: none\nSUMMARY: Clamps 0..=100 cleanly.",
+        )],
+    );
+    let output = sandbox
+        .command(Some(&provider))
+        .args([
+            "run",
+            "--report",
+            sandbox.report_path().to_str().unwrap(),
+            "Add clamp_percent",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = sandbox.report();
+    assert_eq!(report["status"], "completed");
+    assert_eq!(
+        report["tokens_all_agents"].as_u64().unwrap(),
+        report["ledger"]["total_tokens"].as_u64().unwrap() + USAGE_PER_REQUEST
+    );
+
+    let verifier_requests = provider.requests(Agent::Verifier);
+    assert_eq!(verifier_requests.len(), 1);
+    let verifier_prompt = verifier_requests[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(verifier_prompt.contains("Original user request:\nAdd clamp_percent"));
+    assert!(verifier_prompt.contains("Review requirements:\nClamp values to 0..=100"));
+    assert!(verifier_prompt.contains("Focus areas:\nsrc/lib.rs"));
+    assert!(!verifier_prompt.contains("Implemented and independently verified"));
+    let verifier_tools: Vec<&str> = verifier_requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str())
+        .collect();
+    assert!(!verifier_tools.contains(&"run_independent_review"));
+
+    let implementer = provider.requests(Agent::Implementer);
+    let tool_result = last_message(&implementer[2])["content"].as_str().unwrap();
+    assert!(
+        tool_result.contains("Independent review result: ACCEPT (score 100)"),
+        "{tool_result}"
+    );
+    assert!(tool_result.contains("Verifier: PASS"), "{tool_result}");
+    let evidence_line = tool_result
+        .lines()
+        .find_map(|line| line.strip_prefix("Evidence: "))
+        .expect("evidence path in tool result");
+    let evidence_path = Path::new(evidence_line.trim());
+    assert!(evidence_path.is_file());
+    assert!(!evidence_path.starts_with(&sandbox.project));
+    let lifecycle_json = read_json(evidence_path);
+    assert_eq!(lifecycle_json["decision"], "ACCEPT");
+}
+
+#[test]
+fn interactive_pending_review_launches_fresh_verifier_automatically() {
+    let sandbox = Sandbox::with_crate(true);
+    let updated_lib = format!(
+        "{}\n",
+        fixed_lib().replace("0 to 100", "0 through 100").trim_end()
+    );
+    let provider = Provider::start(
+        vec![
+            write_lib(fixed_lib()),
+            Reply::Text("Added clamp_percent. VERS independent review is pending."),
+            Reply::Tool(
+                "create_file",
+                json!({"path": "src/lib.rs", "content": updated_lib}),
+            ),
+            Reply::Tool(
+                "run_independent_review",
+                json!({"requirements": "Verify clamp_percent doc and bounds"}),
+            ),
+            Reply::Text("Fixed the finding and completed independent review."),
+        ],
+        vec![
+            Reply::Text(
+                "VERDICT: FAIL\nFINDING: high | correctness | src/lib.rs:8 | upper bound wording unclear\nSUMMARY: Clarify doc wording.",
+            ),
+            Reply::Text("VERDICT: PASS\nFINDING: none\nSUMMARY: All requirements met."),
+        ],
+    );
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Add clamp_percent.\nAddress the review finding.\n",
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("pending independent review detected; launching fresh verifier subagent"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Lifecycle: REJECT (score 90, 0 repair turn(s))"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "The independent review output was added to the conversation for your next message."
+        ),
+        "{stdout}"
+    );
+
+    // Turn 1's auto-launched verifier findings enter Turn 2's conversation.
+    let implementer = provider.requests(Agent::Implementer);
+    assert_eq!(implementer.len(), 5);
+    let turn2_context = user_text(&implementer[2]);
+    assert!(
+        turn2_context.contains("[Vybrid independent review]"),
+        "{turn2_context}"
+    );
+    assert!(
+        turn2_context.contains("upper bound wording unclear"),
+        "{turn2_context}"
+    );
+
+    // Turn 1 auto-pending (1) + Turn 2 explicit tool review (1); no duplicate post-turn run on Turn 2.
+    let verifier_requests = provider.requests(Agent::Verifier);
+    assert_eq!(verifier_requests.len(), 2);
+    // Regression check for Finding 1: Turn 2 verifier must receive the full S0->S2 diff
+    // (including Turn 1's clamp_percent implementation) and Turn 1's original requirements.
+    let turn2_verifier_prompt = verifier_requests[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        turn2_verifier_prompt.contains("Original user request:\nAdd clamp_percent."),
+        "{turn2_verifier_prompt}"
+    );
+    assert!(
+        turn2_verifier_prompt.contains("Follow-up user request:\nAddress the review finding."),
+        "{turn2_verifier_prompt}"
+    );
+    assert!(
+        turn2_verifier_prompt.contains("+pub fn clamp_percent"),
+        "Turn 2 diff lost Turn 1 edits: {turn2_verifier_prompt}"
+    );
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("gates:")),
+        "gates should not re-run redundantly after tool review passed: {stdout}"
+    );
+}
+
+#[test]
+fn blocked_verifier_retries_next_turn_and_new_clears_stale_review_prompt() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            // Turn 1: edit and trigger pending review -> verifier returns malformed reply (BLOCKED).
+            write_lib(fixed_lib()),
+            Reply::Text("Added clamp_percent. VERS v0.2 review is pending."),
+            // Turn 2: no edits, still pending -> verifier must retry instead of skipping as AlreadyReviewed.
+            Reply::Text("Independent review has not been run yet."),
+        ],
+        vec![
+            Reply::Text("Unstructured malformed reply with no verdict line."),
+            Reply::Text("VERDICT: PASS\nFINDING: none\nSUMMARY: Verified on retry."),
+            Reply::Text("VERDICT: PASS\nFINDING: none\nSUMMARY: Manual review after /new."),
+        ],
+    );
+    let output = run_with_input(
+        &mut sandbox.command(Some(&provider)),
+        "Implement secret invoice rounding.\nRetry the pending review.\n/new\n/review\n",
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Lifecycle: BLOCKED (not scored, 0 repair turn(s))"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Lifecycle: ACCEPT (score 100, 0 repair turn(s))"),
+        "{stdout}"
+    );
+
+    let verifier_requests = provider.requests(Agent::Verifier);
+    assert_eq!(verifier_requests.len(), 3);
+    // Verifier #2 retried on the unchanged tree after Verifier #1 ended BLOCKED.
+    let retry_prompt = verifier_requests[1]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        retry_prompt.contains("Implement secret invoice rounding."),
+        "{retry_prompt}"
+    );
+    // Verifier #3 ran via `/review` after `/new`: must NOT leak Turn 1's stale prompt.
+    let manual_prompt = verifier_requests[2]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        !manual_prompt.contains("Implement secret invoice rounding."),
+        "stale prompt leaked across /new: {manual_prompt}"
+    );
+}
+
+#[test]
+fn interactive_manual_review_command_and_auto_review_off() {
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            write_lib(fixed_lib()),
+            Reply::Text("Changes written. VERS independent review is pending."),
+        ],
+        vec![Reply::Text(
+            "VERDICT: PASS\nFINDING: none\nSUMMARY: Dirty changes pass review.",
+        )],
+    );
+    let output = run_with_input(
+        sandbox
+            .command(Some(&provider))
+            .env("VYBRID_AUTO_REVIEW", "off"),
+        "/review\nAdd clamp_percent.\n/review Verify clamp_percent bounds\n",
+    );
+
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("No uncommitted changes to review"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("pending independent review detected"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("gates: fmt pass, check pass, clippy pass, test pass"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Lifecycle: ACCEPT (score 100, 0 repair turn(s))"),
+        "{stdout}"
+    );
+    let verifier_requests = provider.requests(Agent::Verifier);
+    assert_eq!(verifier_requests.len(), 1);
+    let prompt = verifier_requests[0]["messages"][1]["content"]
+        .as_str()
+        .unwrap();
+    assert!(prompt.contains("Verify clamp_percent bounds"), "{prompt}");
+}
+
+#[test]
+fn run_independent_review_blocks_on_tree_mutation_and_skips_inside_ut() {
+    // Part A: working tree mutated during tool-invoked review must block acceptance.
+    let sandbox = Sandbox::with_crate(true);
+    let provider = Provider::start(
+        vec![
+            write_lib(lib_with_a_writing_test()),
+            Reply::Tool(
+                "run_independent_review",
+                json!({"requirements": "Verify the writing test"}),
+            ),
+            Reply::Text("Review returned a blocker."),
+        ],
+        vec![
+            Reply::Tool(
+                "run_cargo",
+                json!({"subcommand": "test", "extra_args": ["--", "--ignored"]}),
+            ),
+            Reply::Text("VERDICT: PASS\nFINDING: none\nSUMMARY: ok"),
+        ],
+    );
+    let output = sandbox
+        .command(Some(&provider))
+        .args([
+            "run",
+            "--report",
+            sandbox.report_path().to_str().unwrap(),
+            "Add test",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let implementer = provider.requests(Agent::Implementer);
+    let tool_result = last_message(&implementer[2])["content"].as_str().unwrap();
+    assert!(
+        tool_result.contains("Independent review result: BLOCKED"),
+        "{tool_result}"
+    );
+    assert!(
+        tool_result.contains("working tree changed while the verifier ran"),
+        "{tool_result}"
+    );
+
+    // Part B: inside --ut, run_independent_review defers to UT so verifier runs only once.
+    let ut_sandbox = Sandbox::with_crate(true);
+    let ut_provider = Provider::start(
+        vec![
+            write_lib(fixed_lib()),
+            Reply::Tool(
+                "run_independent_review",
+                json!({"requirements": "Clamp 0..=100"}),
+            ),
+            Reply::Text("Stopping for UT verification."),
+        ],
+        vec![Reply::Text(
+            "VERDICT: PASS\nFINDING: none\nSUMMARY: Clamps cleanly.",
+        )],
+    );
+    let ut_output = ut_sandbox
+        .command(Some(&ut_provider))
+        .args([
+            "run",
+            "--ut",
+            "--report",
+            ut_sandbox.report_path().to_str().unwrap(),
+            "Add clamp_percent",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ut_output.status.code(), Some(0));
+    let ut_implementer = ut_provider.requests(Agent::Implementer);
+    let defer_msg = last_message(&ut_implementer[2])["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        defer_msg.contains("already managed by Vybrid's UT lifecycle"),
+        "{defer_msg}"
+    );
+    assert_eq!(ut_provider.requests(Agent::Verifier).len(), 1);
 }

@@ -10,7 +10,7 @@ static BLOCKING_WORKERS: LazyLock<Arc<tokio::sync::Semaphore>> =
 use crate::lsp::{RustLspManager, RustLspOperation, RustLspQuery};
 use crate::memory::MemoryStore;
 
-use super::{cargo, file_ops, grep, memory, output, project, rust, search, shell};
+use super::{cargo, file_ops, grep, memory, output, project, review, rust, search, shell};
 
 #[derive(Clone, Default)]
 pub struct ToolRuntime {
@@ -23,6 +23,10 @@ pub struct ToolRuntime {
     /// Only for direct user prompts in the REPL. UT and mesh use their own
     /// project context, tools and verification flow.
     pub interactive_chat: bool,
+    /// Shared fresh-verifier subagent context for non-UT turns.
+    pub review: Option<Arc<review::ReviewContext>>,
+    /// True while `ut::run` owns gates and verifier orchestration.
+    pub ut_managed: bool,
 }
 
 #[derive(Debug)]
@@ -134,6 +138,7 @@ async fn execute_tool_scheduled(
             | "explain_rust_diagnostic"
             | "rust_lsp_query"
             | "google_search"
+            | "run_independent_review"
     ) {
         let permit = BLOCKING_WORKERS.clone().acquire_owned().await?;
         let name = name.to_owned();
@@ -459,6 +464,24 @@ async fn execute_tool_inner(
         "mark_todo_complete" => {
             let task = args["task_description"].as_str().unwrap_or("");
             project::mark_todo_complete(task)
+        }
+
+        "run_independent_review" => {
+            if runtime.ut_managed {
+                Ok("This turn is already managed by Vybrid's UT lifecycle, which runs all four gates and launches the fresh independent verifier automatically once you stop editing. Finish your edits and stop without calling run_independent_review.".to_owned())
+            } else if let Some(review_ctx) = runtime.review.as_ref() {
+                let requirements = args["requirements"].as_str().unwrap_or("");
+                let focus = args["focus"].as_str();
+                let root =
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                review_ctx
+                    .run_tool(&root, requirements, focus, &runtime.output_store)
+                    .await
+            } else {
+                Err(anyhow!(
+                    "run_independent_review is not available in this runtime context"
+                ))
+            }
         }
 
         // Unknown tool

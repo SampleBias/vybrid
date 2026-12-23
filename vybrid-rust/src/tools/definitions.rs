@@ -419,5 +419,21 @@ fn build_all_tools() -> Vec<Tool> {
                 }),
             },
         },
+        Tool {
+            tool_type: "function".to_string(),
+            function: FunctionDef {
+                name: "run_independent_review".to_string(),
+                description: "Run gates and a fresh read-only verifier on current changes."
+                    .to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "requirements": {"type": "string"},
+                        "focus": {"type": "string"}
+                    },
+                    "required": ["requirements"]
+                }),
+            },
+        },
     ]
 }

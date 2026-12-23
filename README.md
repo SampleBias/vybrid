@@ -52,6 +52,7 @@ Vybrid formats headings, bold text, lists, and inline code in the terminal. Fenc
 | `/reasoning` | Expand or collapse the latest reasoning panel in chat (**Ctrl+O**) |
 | `/add <path>` | Add a file to the conversation |
 | `/ut <task>` | Run a task with checks and independent review |
+| `/review [requirements]` | Run the gates and launch a fresh verifier subagent on uncommitted changes |
 | `/mesh [task]` | Make this window Primary and open five Vybrid workers (experimental) |
 | `/dash` | Inspect and control the active mesh in Primary |
 | `/control` | Attach a second Vybrid terminal to the active task in this Git worktree |

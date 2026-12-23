@@ -205,6 +205,13 @@ MUTANTS = [
         "tests": "lifecycle_blocks",
     },
     {
+        "name": "a tree change during tool review is ignored",
+        "file": "src/tools/review.rs",
+        "old": "Ok(after) if after == *tree => {}",
+        "new": "Ok(_) if true => {}",
+        "tests": "blocks_on_tree_mutation",
+    },
+    {
         "name": "the verifier has no time limit of its own",
         "file": "src/lifecycle.rs",
         "old": "finish_within(child, job.timeout)",
