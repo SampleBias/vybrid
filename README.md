@@ -63,7 +63,38 @@ Vybrid formats headings, bold text, lists, and inline code in the terminal. Fenc
 | `/help` | Show all commands |
 | `exit` | Quit |
 
-For a task without interactive prompts: `vybrid run "Fix the failing build"`.
+For a task without interactive prompts, use `vybrid run` (plain) or `vybrid run --ut` (verified lifecycle).
+
+### Headless runs: plain vs `--ut`
+
+Both modes run the same Rust coding agent with a pre-injected compact project file map (in Git or Cargo repositories without a custom `index.md`) and read/edit batching. They differ in who verifies the change and decides when the task is complete:
+
+```bash
+# Fast single-agent run (model decides checks and when to stop)
+vybrid run "Fix the failing build"
+
+# Verified lifecycle (4 Cargo gates + fresh read-only verifier + repair loop)
+vybrid run --ut "Fix the failing build"
+
+# Verified lifecycle with a second model for the independent verifier
+VYBRID_VERIFIER_MODEL=openai/gpt-4.1-mini vybrid run --ut "Fix the failing build"
+```
+
+| | `vybrid run` (plain) | `vybrid run --ut` (and `/ut <task>` in chat) |
+| --- | --- | --- |
+| **Workflow** | Single implementer turn; stops when the model finishes calling tools | Baseline Git snapshot → implementer → 4 Cargo gates → fresh read-only verifier subprocess → repair loop → acceptance decision |
+| **Tools offered** | All 22 tools (`VYBRID_AUTO_REVIEW` defaults to `off` in headless mode) | 21 tools (`run_independent_review` is omitted because `--ut` owns verification) |
+| **Mechanical gates** | Model chooses which `run_cargo` checks to run | Harness runs `cargo fmt --check`, `cargo check`, `cargo clippy`, and `cargo test` directly on the candidate tree |
+| **Independent review** | Only if the model or user invokes `run_independent_review` / `/review` | Always spawns a separate `vybrid run --role verifier` process with a blank context, read-only tools, gate results, diff, and changed files |
+| **Repair loop** | None beyond the single turn | On gate failure or verifier `FAIL`, feeds errors/findings back to the implementer for up to `VYBRID_UT_MAX_REPAIRS` turns (default `2`) |
+| **Exit codes** | `0` completed, `1` error, `2` usage/config error | `0` `ACCEPT` (all 4 gates pass, verifier `PASS`, score ≥ 90), `1` `REJECT`/error, `2` usage/config error, `3` `BLOCKED` |
+| **Best used for** | Lowest token spend, fastest turnaround, peer comparisons with other single-agent CLIs | Unattended/CI runs, harder constraints, or weaker models where automatic verify-and-repair matters more than raw speed |
+
+**Tips for getting the best performance:**
+- **Use plain mode when speed and token efficiency are the priority.** Plain mode avoids running all four Cargo gates and a second agent process after edits.
+- **Use `--ut` with `VYBRID_VERIFIER_MODEL` set to a second model family when correctness confidence is the priority.** Without `VYBRID_VERIFIER_MODEL`, the verifier reuses the implementer's model, which can share the same blind spots on subtle requirement constraints.
+- **Budget time and repairs for `--ut`.** Because `--ut` runs four Cargo gates plus a verifier process and up to two repair passes, tune `VYBRID_UT_MAX_REPAIRS` (default `2`) and `VYBRID_VERIFIER_TIMEOUT_SECS` (default `900`) to fit your job timeout.
+- **Pass `--report <path>` in either mode** to write a structured JSON run report containing token usage, tool calls, gate results, and verifier findings.
 
 When the provider sends a reasoning summary, it appears collapsed above `You>`. Press **Ctrl+O** while typing to toggle it without losing your draft. Use **PgUp** and **PgDn** for longer summaries. If the provider sends only the existing Thinking text, the panel is labeled **Thinking**. Toggling is local and leaves `/thinking` settings unchanged.
 
